@@ -1,9 +1,9 @@
 -- ==========================================
--- GROW FRUITS TO FIGHT - V2 [SHELL COLLECTOR // VOID ROOT]
--- Fokus: Pengumpulan Cangkang Berdasarkan Filter Rarity
+-- GROW FRUITS TO FIGHT - V4 [SHELL COLLECTOR // VOID ROOT]
+-- Fokus: 100% Cangkang (Auto-Load Database FruitConfig + Filter Nilai >= 1M+ & Per Nama)
 -- ==========================================
 local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -11,139 +11,196 @@ local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
 
--- Konfigurasi & Filter Rarity Cangkang
 local env = (type(getgenv) == "function" and getgenv()) or _G
-if env.Shell_AutoCollect == nil then env.Shell_AutoCollect = false end
-if env.Shell_OnlyShellKeyword == nil then env.Shell_OnlyShellKeyword = false end
-if env.Shell_AntiAFK == nil then env.Shell_AntiAFK = true end
-
--- Filter Rarity (Default: hanya ambil Rare ke atas agar tidak penuh sampah Common)
-if env.Shell_Rarity == nil then
-    env.Shell_Rarity = {
-        Common = false,
-        Uncommon = false,
-        Rare = true,
-        Epic = true,
-        Legendary = true,
-        Mythic = true,
-        Secret = true,
-    }
-end
-
-local RARITY_PRIORITY = {
-    Secret = 7,
-    Mythic = 6,
-    Legendary = 5,
-    Epic = 4,
-    Rare = 3,
-    Uncommon = 2,
-    Common = 1,
-}
+if env.ShellV4_AutoCollect == nil then env.ShellV4_AutoCollect = false end
+if env.ShellV4_MinValue == nil then env.ShellV4_MinValue = 1000 end -- Default: >= 1K
+if env.ShellV4_AntiAFK == nil then env.ShellV4_AntiAFK = true end
+if env.ShellV4_ShellFilter == nil then env.ShellV4_ShellFilter = {} end
 
 local currentStatus = "Idle"
 local collectedCount = 0
-local recentlyClaimed = {} -- Anti-loop pada objek yang baru diambil
+local recentlyClaimed = {}
 
 -- ==========================================
--- 1. DETEKSI CANGKANG & KLASIFIKASI RARITY
+-- 1. PARSER NILAI ANGKA (1, 10K, 1M, 100M, 1B+)
 -- ==========================================
-local function getObjectPart(obj)
-    if not obj then return nil end
-    if obj:IsA("BasePart") then return obj end
-    if obj:IsA("Model") then
-        return obj.PrimaryPart
-            or obj:FindFirstChild("HumanoidRootPart")
-            or obj:FindFirstChild("Handle")
-            or obj:FindFirstChildWhichIsA("BasePart", true)
+local SUFFIX_MULT = {
+    k = 1e3,
+    m = 1e6,
+    b = 1e9,
+    t = 1e12,
+    qa = 1e15,
+    qi = 1e18,
+}
+
+local function parseNumericValue(raw)
+    if type(raw) == "number" then return raw end
+    if type(raw) ~= "string" then return 0 end
+
+    local cleaned = raw:gsub(",", ""):gsub("%s+", ""):lower()
+    local numStr, suffix = cleaned:match("([%d%.]+)([a-z]*)")
+    local num = tonumber(numStr)
+    if not num then return 0 end
+
+    if suffix and suffix ~= "" and SUFFIX_MULT[suffix] then
+        return num * SUFFIX_MULT[suffix]
     end
-    return nil
+    return num
 end
 
-local function isTreeOrNPC(obj)
-    -- Abaikan pohon kebun pemain, NPC, dan musuh
-    if obj:IsDescendantOf(workspace:FindFirstChild("ArbresEnclosClient") or workspace) and workspace:FindFirstChild("ArbresEnclosClient") and obj:IsDescendantOf(workspace.ArbresEnclosClient) then
-        return true
-    end
-    if workspace:FindFirstChild("Ennemis") and obj:IsDescendantOf(workspace.Ennemis) then
-        return true
-    end
-    if workspace:FindFirstChild("PNJ") and obj:IsDescendantOf(workspace.PNJ) then
-        return true
-    end
-    if obj:FindFirstChildOfClass("Humanoid") then
-        return true
-    end
-    return false
+local function formatShortValue(num)
+    if not num or num <= 0 then return "?" end
+    if num >= 1e15 then return string.format("%.2gQa", num / 1e15) end
+    if num >= 1e12 then return string.format("%.2gT", num / 1e12) end
+    if num >= 1e9  then return string.format("%.2gB", num / 1e9) end
+    if num >= 1e6  then return string.format("%.2gM", num / 1e6) end
+    if num >= 1e3  then return string.format("%.2gK", num / 1e3) end
+    return tostring(math.floor(num))
 end
 
--- Kumpulkan semua teks metadata dari Nama, Attribute, dan BillboardGui
-local function extractMetadataText(obj)
-    local parts = { obj.Name }
-    if obj.Parent and obj.Parent ~= workspace then
-        table.insert(parts, obj.Parent.Name)
+-- ==========================================
+-- 2. AUTO-LOAD DATABASE CANGKANG DARI FRUITCONFIG
+-- ==========================================
+local ShellCatalog = {} -- { name = string, value = number, valText = string, rarity = string }
+local CatalogByName = {}
+
+local function registerShellEntry(name, numericVal, rarityStr)
+    if type(name) ~= "string" or name == "" then return end
+    local existing = CatalogByName[name]
+    if existing then
+        if numericVal > existing.value then
+            existing.value = numericVal
+            existing.valText = formatShortValue(numericVal)
+        end
+        if rarityStr and rarityStr ~= "" then
+            existing.rarity = rarityStr
+        end
+        return
     end
 
-    for k, v in pairs(obj:GetAttributes()) do
-        table.insert(parts, tostring(k) .. "=" .. tostring(v))
-    end
+    local entry = {
+        name = name,
+        value = numericVal or 0,
+        valText = formatShortValue(numericVal or 0),
+        rarity = tostring(rarityStr or "")
+    }
+    CatalogByName[name] = entry
+    table.insert(ShellCatalog, entry)
 
-    for _, desc in ipairs(obj:GetDescendants()) do
-        if desc:IsA("TextLabel") and desc.Text ~= "" then
-            table.insert(parts, desc.Text)
-        elseif desc:IsA("StringValue") and desc.Value ~= "" then
-            table.insert(parts, desc.Value)
+    if env.ShellV4_ShellFilter[name] == nil then
+        env.ShellV4_ShellFilter[name] = true
+    end
+end
+
+-- Seed awal dari yang sudah terdeteksi di server
+local BASE_SEEDS = {
+    {"White", 1}, {"Sprout", 3}, {"Leaf", 10}, {"Coral", 30},
+    {"Dew", 100}, {"Jade", 300}, {"Amber", 1000}, {"Ruby", 3000}, {"Frost", 10000}
+}
+for _, s in ipairs(BASE_SEEDS) do
+    registerShellEntry(s[1], s[2], "")
+end
+
+-- Baca seluruh database asli dari ReplicatedStorage.FruitSystem.FruitConfig
+local function loadDatabaseFromFruitConfig()
+    local fsFolder = ReplicatedStorage:FindFirstChild("FruitSystem")
+    local fcMod = fsFolder and fsFolder:FindFirstChild("FruitConfig")
+    if not (fcMod and fcMod:IsA("ModuleScript")) then return end
+
+    local ok, data = pcall(require, fcMod)
+    if not (ok and type(data) == "table") then return end
+
+    local function scanTable(tbl, depth)
+        if depth > 3 then return end
+        for k, v in pairs(tbl) do
+            if type(v) == "table" then
+                local rawVal = v.Valeur or v.Value or v.Prix or v.Price or v.Gain or v.Argent or v.Reward or v.Montant
+                local rawRar = v.Rarete or v.Rarity or v.Tier or v.Classe
+                local itemName = (type(v.Nom) == "string" and v.Nom)
+                    or (type(v.Name) == "string" and v.Name)
+                    or (type(k) == "string" and k)
+                    or nil
+
+                local numVal = parseNumericValue(rawVal)
+                if itemName and numVal > 0 then
+                    registerShellEntry(itemName, numVal, rawRar)
+                else
+                    scanTable(v, depth + 1)
+                end
+            end
         end
     end
 
-    return table.concat(parts, " | "):lower()
+    scanTable(data, 1)
 end
 
--- Tentukan Rarity dari teks metadata (mendukung istilah Inggris & Prancis)
-local function detectRarity(metaLower)
-    if metaLower:find("secret") or metaLower:find("divine") or metaLower:find("celestial") or metaLower:find("godly") or metaLower:find("exclusif") then
-        return "Secret"
+loadDatabaseFromFruitConfig()
+
+-- Urutkan katalog dari nilai tertinggi (1M+ di paling atas) ke terendah
+local function sortCatalog()
+    table.sort(ShellCatalog, function(a, b)
+        if a.value ~= b.value then
+            return a.value > b.value
+        end
+        return a.name < b.name
+    end)
+end
+sortCatalog()
+
+-- ==========================================
+-- 3. DETEKSI CANGKANG DI WORKSPACE.FRUITSSAUVAGES
+-- ==========================================
+local function getShellAnchor(shellObj)
+    if not (shellObj and shellObj.Parent) then return nil, nil end
+    local anchor = shellObj:FindFirstChild("Ancre")
+    local prompt = (anchor and anchor:FindFirstChildWhichIsA("ProximityPrompt"))
+        or shellObj:FindFirstChildWhichIsA("ProximityPrompt", true)
+
+    if not anchor then
+        if shellObj:IsA("BasePart") then
+            anchor = shellObj
+        elseif shellObj:IsA("Model") then
+            anchor = shellObj.PrimaryPart or shellObj:FindFirstChildWhichIsA("BasePart", true)
+        end
     end
-    if metaLower:find("mythic") or metaLower:find("mythique") then
-        return "Mythic"
+
+    if anchor and anchor:IsA("BasePart") then
+        return anchor, prompt
     end
-    if metaLower:find("legendary") or metaLower:find("legendaire") or metaLower:find("légendaire") then
-        return "Legendary"
-    end
-    if metaLower:find("epic") or metaLower:find("epique") or metaLower:find("épique") then
-        return "Epic"
-    end
-    -- Cek uncommon sebelum rare/common agar tidak ketukar
-    if metaLower:find("uncommon") or metaLower:find("peu commun") or metaLower:find("inhabitu") then
-        return "Uncommon"
-    end
-    if metaLower:find("rare") or metaLower:find("rareté") or metaLower:find("rarete") then
-        return "Rare"
-    end
-    if metaLower:find("common") or metaLower:find("commun") then
-        return "Common"
-    end
-    return nil
+    return nil, nil
 end
 
-local function isShellCandidate(obj, metaLower)
-    -- Jika mode Strict Keyword aktif, wajib mengandung kata cangkang/shell/coquillage/pearl
-    if env.Shell_OnlyShellKeyword then
-        return metaLower:find("shell") ~= nil
-            or metaLower:find("cangkang") ~= nil
-            or metaLower:find("coquillage") ~= nil
-            or metaLower:find("conch") ~= nil
-            or metaLower:find("clam") ~= nil
-            or metaLower:find("pearl") ~= nil
+local function extractLiveShellValue(shellObj)
+    -- 1. Cek TextLabel pada BillboardGui cangkang (contoh: "10K", "1.5M", "250M")
+    for _, d in ipairs(shellObj:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text ~= "" then
+            local parsed = parseNumericValue(d.Text)
+            if parsed > 0 then
+                return parsed, d.Text:gsub("%s+", "")
+            end
+        end
     end
-
-    -- Jika tidak strict: kecualikan pohon/buah kebun, terima semua pickup ground (FruitsSauvages, Secrets, EtoilesTombees, Model)
-    if metaLower:find("tree") or metaLower:find("arbre") or metaLower:find("seed") or metaLower:find("graine") then
-        return false
+    -- 2. Cek Attributes pada model/Ancre
+    for _, v in pairs(shellObj:GetAttributes()) do
+        local parsed = parseNumericValue(v)
+        if parsed > 0 then
+            return parsed, formatShortValue(parsed)
+        end
     end
-    return true
+    -- 3. Fallback ke katalog database
+    local cat = CatalogByName[shellObj.Name]
+    if cat and cat.value > 0 then
+        return cat.value, cat.valText
+    end
+    return 0, "?"
 end
 
-local function findBestShell()
+local onNewShellDiscovered = nil
+
+local function getBestShell()
+    local fs = workspace:FindFirstChild("FruitsSauvages")
+    if not fs then return nil end
+
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not root then return nil end
@@ -155,81 +212,53 @@ local function findBestShell()
         end
     end
 
-    -- Folder potensial tempat cangkang / pickup liar berada
-    local searchRoots = {
-        workspace:FindFirstChild("FruitsSauvages"),
-        workspace:FindFirstChild("Secrets"),
-        workspace:FindFirstChild("EtoilesTombees"),
-    }
-
-    -- Tambahkan folder/model anak workspace selain Ennemis, ArbresEnclosClient, PNJ, Map
-    local ignoredTop = {
-        Ennemis = true, ArbresEnclosClient = true, PNJ = true,
-        Terrain = true, Camera = true, MurArene = true
-    }
-    for _, child in ipairs(workspace:GetChildren()) do
-        if (child:IsA("Folder") or child:IsA("Model")) and not ignoredTop[child.Name] and not Players:GetPlayerFromCharacter(child) then
-            table.insert(searchRoots, child)
-        end
-    end
-
-    local visited = {}
-    local bestObj, bestPrompt, bestTouch, bestPart = nil, nil, nil, nil
-    local bestScore = -1
+    local bestShell, bestAnchor, bestPrompt = nil, nil, nil
+    local bestVal = -1
     local bestDist = math.huge
     local bestLabel = ""
 
-    local function evaluateContainer(container)
-        if not container then return end
-        for _, desc in ipairs(container:GetDescendants()) do
-            if desc:IsA("ProximityPrompt") or desc:IsA("TouchTransmitter") or desc:IsA("ClickDetector") then
-                local item = desc.Parent
-                if item and item:IsA("BasePart") and item.Parent and item.Parent ~= workspace and item.Parent:IsA("Model") then
-                    item = item.Parent
+    for _, shell in ipairs(fs:GetChildren()) do
+        if not recentlyClaimed[shell] then
+            local anchor, prompt = getShellAnchor(shell)
+            if anchor and prompt and prompt.Enabled then
+                local shellName = shell.Name
+                local numVal, valStr = extractLiveShellValue(shell)
+
+                -- Daftarkan otomatis jika cangkang baru muncul di map dan belum ada di katalog
+                if not CatalogByName[shellName] then
+                    registerShellEntry(shellName, numVal, "")
+                    sortCatalog()
+                    if onNewShellDiscovered then
+                        task.spawn(onNewShellDiscovered)
+                    end
+                elseif numVal > CatalogByName[shellName].value then
+                    CatalogByName[shellName].value = numVal
+                    CatalogByName[shellName].valText = valStr
                 end
 
-                if item and not visited[item] and not recentlyClaimed[item] and not isTreeOrNPC(item) then
-                    visited[item] = true
-                    if desc:IsA("ProximityPrompt") and not desc.Enabled then
-                        continue
-                    end
+                local nameAllowed = (env.ShellV4_ShellFilter[shellName] ~= false)
+                local valueAllowed = (numVal >= (tonumber(env.ShellV4_MinValue) or 0))
 
-                    local part = getObjectPart(item)
-                    if part then
-                        local meta = extractMetadataText(item)
-                        if isShellCandidate(item, meta) then
-                            local rarity = detectRarity(meta)
-                            -- Hanya ambil jika rarity-nya dicentang oleh user
-                            if rarity and env.Shell_Rarity[rarity] == true then
-                                local prio = RARITY_PRIORITY[rarity] or 0
-                                local dist = (part.Position - root.Position).Magnitude
-                                if (prio > bestScore) or (prio == bestScore and dist < bestDist) then
-                                    bestScore = prio
-                                    bestDist = dist
-                                    bestObj = item
-                                    bestPart = part
-                                    bestPrompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
-                                    bestTouch = item:FindFirstChildWhichIsA("TouchTransmitter", true)
-                                    bestLabel = "[" .. rarity:upper() .. "] " .. item.Name
-                                end
-                            end
-                        end
+                if nameAllowed and valueAllowed then
+                    local dist = (anchor.Position - root.Position).Magnitude
+                    if (numVal > bestVal) or (numVal == bestVal and dist < bestDist) then
+                        bestVal = numVal
+                        bestDist = dist
+                        bestShell = shell
+                        bestAnchor = anchor
+                        bestPrompt = prompt
+                        bestLabel = string.format("%s (%s)", shellName, valStr)
                     end
                 end
             end
         end
     end
 
-    for _, folder in ipairs(searchRoots) do
-        evaluateContainer(folder)
-    end
-
-    if bestObj and bestPart then
+    if bestShell and bestAnchor and bestPrompt then
         return {
-            object = bestObj,
-            part = bestPart,
+            shell = bestShell,
+            anchor = bestAnchor,
             prompt = bestPrompt,
-            touch = bestTouch,
             label = bestLabel
         }
     end
@@ -237,19 +266,19 @@ local function findBestShell()
 end
 
 -- ==========================================
--- 2. WORKER PENGUMPUL CANGKANG
+-- 4. WORKER PENGUMPUL CANGKANG
 -- ==========================================
-local function triggerInteraction(target)
+local function collectShell(target)
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not (root and target and target.part) then return end
+    if not (root and target and target.anchor and target.anchor.Parent) then return end
 
-    -- Teleport tepat ke posisi cangkang
-    root.CFrame = CFrame.new(target.part.Position + Vector3.new(0, 2.5, 0))
+    root.CFrame = CFrame.new(target.anchor.Position + Vector3.new(0, 2.2, 0))
     root.AssemblyLinearVelocity = Vector3.zero
-    task.wait(0.12)
+    root.AssemblyAngularVelocity = Vector3.zero
+    task.wait(0.1)
 
-    if target.prompt and target.prompt.Parent then
+    if target.prompt and target.prompt.Parent and target.prompt.Enabled then
         if type(fireproximityprompt) == "function" then
             pcall(fireproximityprompt, target.prompt)
         else
@@ -261,47 +290,35 @@ local function triggerInteraction(target)
         end
     end
 
-    if target.touch and target.touch.Parent and type(firetouchinterest) == "function" then
-        local touchPart = target.touch.Parent
-        pcall(firetouchinterest, root, touchPart, 0)
-        task.wait(0.05)
-        pcall(firetouchinterest, root, touchPart, 1)
-    end
-
-    local click = target.object:FindFirstChildWhichIsA("ClickDetector", true)
-    if click and type(fireclickdetector) == "function" then
-        pcall(fireclickdetector, click)
-    end
-
-    recentlyClaimed[target.object] = os.clock() + 4
+    recentlyClaimed[target.shell] = os.clock() + 3
     collectedCount += 1
 end
 
 task.spawn(function()
-    while task.wait(0.25) do
-        if not env.Shell_AutoCollect then
+    while task.wait(0.2) do
+        if not env.ShellV4_AutoCollect then
             currentStatus = "Idle"
             continue
         end
 
-        local target = findBestShell()
+        local target = getBestShell()
         if target then
             currentStatus = target.label
-            triggerInteraction(target)
-            task.wait(0.15)
+            collectShell(target)
+            task.wait(0.12)
         else
-            currentStatus = "Menunggu Rarity Pilihan..."
+            currentStatus = "Menunggu >= " .. formatShortValue(env.ShellV4_MinValue)
         end
     end
 end)
 
 -- ==========================================
--- 3. ANTI-AFK
+-- 5. ANTI-AFK
 -- ==========================================
-if not env._GFFShellAntiAFK then
-    env._GFFShellAntiAFK = true
+if not env._GFFShellV4AntiAFK then
+    env._GFFShellV4AntiAFK = true
     LocalPlayer.Idled:Connect(function()
-        if not env.Shell_AntiAFK then return end
+        if not env.ShellV4_AntiAFK then return end
         pcall(function()
             VirtualUser:CaptureController()
             VirtualUser:ClickButton2(Vector2.new())
@@ -310,7 +327,7 @@ if not env._GFFShellAntiAFK then
 end
 
 -- ==========================================
--- 4. MONOCHROME UI: VOID // ROOT (RARITY SELECTOR)
+-- 6. MONOCHROME UI: VOID // ROOT (DYNAMIC CATALOG + MIN VALUE)
 -- ==========================================
 local Theme = {
     Bg = Color3.fromRGB(14, 14, 16),
@@ -343,13 +360,13 @@ local function addStroke(parent, color, thickness)
 end
 
 local targetParent = (gethui and gethui()) or CoreGui
-for _, name in ipairs({"GFFShellUI", "GFFMonochromeUI", "RagdollMonochromeUI"}) do
+for _, name in ipairs({"GFFShellV4UI", "GFFShellV3UI", "GFFShellUI", "GFFMonochromeUI"}) do
     local old = targetParent:FindFirstChild(name)
     if old then old:Destroy() end
 end
 
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "GFFShellUI"
+ScreenGui.Name = "GFFShellV4UI"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.IgnoreGuiInset = true
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -357,7 +374,7 @@ ScreenGui.Parent = targetParent
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
-MainFrame.Size = UDim2.fromOffset(278, 430)
+MainFrame.Size = UDim2.fromOffset(278, 435)
 MainFrame.Position = UDim2.fromOffset(24, 54)
 MainFrame.BackgroundColor3 = Theme.Bg
 MainFrame.BackgroundTransparency = 0.04
@@ -398,7 +415,7 @@ TitleLabel.Size = UDim2.new(1, -96, 0, 18)
 TitleLabel.Position = UDim2.fromOffset(36, 7)
 TitleLabel.BackgroundTransparency = 1
 TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.Text = "Shell Collector V2"
+TitleLabel.Text = "Shell Collector V4"
 TitleLabel.TextColor3 = Theme.Text
 TitleLabel.TextSize = 13
 TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -510,7 +527,7 @@ BrandTitle.TextColor3 = Theme.Muted
 BrandTitle.TextSize = 9
 BrandTitle.Parent = EmblemCard
 
--- Stats Card
+-- Counter & DB Count Bar
 local StatsRow = Instance.new("Frame")
 StatsRow.Size = UDim2.new(1, 0, 0, 28)
 StatsRow.BackgroundColor3 = Theme.RowBg
@@ -525,47 +542,46 @@ StatsText.Size = UDim2.new(1, -20, 1, 0)
 StatsText.Position = UDim2.fromOffset(10, 0)
 StatsText.BackgroundTransparency = 1
 StatsText.Font = Enum.Font.Code
-StatsText.Text = "Terkumpul: 0 cangkang"
+StatsText.Text = "Diambil: 0 | DB: " .. tostring(#ShellCatalog) .. " jenis"
 StatsText.TextColor3 = Theme.Text
 StatsText.TextSize = 11
 StatsText.TextXAlignment = Enum.TextXAlignment.Left
 StatsText.Parent = StatsRow
 
-local function createToggle(labelText, subText, getStateFn, setStateFn, order)
+local function createToggle(parentContainer, labelText, subText, getStateFn, setStateFn, order)
     local Row = Instance.new("TextButton")
     Row.Size = UDim2.new(1, 0, 0, 38)
     Row.BackgroundColor3 = Theme.RowBg
     Row.AutoButtonColor = false
     Row.Text = ""
     Row.LayoutOrder = order
-    Row.Parent = Content
+    Row.Parent = parentContainer
     addCorner(Row, 7)
     local RowStroke = addStroke(Row, Theme.Border, 1)
 
-    local hasSub = (type(subText) == "string" and #subText > 0)
     local Label = Instance.new("TextLabel")
-    Label.Size = UDim2.new(1, -64, 0, hasSub and 16 or 38)
-    Label.Position = UDim2.fromOffset(11, hasSub and 4 or 0)
+    Label.Size = UDim2.new(1, -64, 0, 16)
+    Label.Position = UDim2.fromOffset(11, 4)
     Label.BackgroundTransparency = 1
     Label.Font = Enum.Font.GothamSemibold
     Label.Text = labelText
     Label.TextColor3 = Theme.Text
     Label.TextSize = 12
     Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.TextTruncate = Enum.TextTruncate.AtEnd
     Label.Parent = Row
 
-    if hasSub then
-        local Sub = Instance.new("TextLabel")
-        Sub.Size = UDim2.new(1, -64, 0, 13)
-        Sub.Position = UDim2.fromOffset(11, 20)
-        Sub.BackgroundTransparency = 1
-        Sub.Font = Enum.Font.Code
-        Sub.Text = subText
-        Sub.TextColor3 = Theme.Muted
-        Sub.TextSize = 9
-        Sub.TextXAlignment = Enum.TextXAlignment.Left
-        Sub.Parent = Row
-    end
+    local Sub = Instance.new("TextLabel")
+    Sub.Size = UDim2.new(1, -64, 0, 13)
+    Sub.Position = UDim2.fromOffset(11, 20)
+    Sub.BackgroundTransparency = 1
+    Sub.Font = Enum.Font.Code
+    Sub.Text = subText
+    Sub.TextColor3 = Theme.Muted
+    Sub.TextSize = 9
+    Sub.TextXAlignment = Enum.TextXAlignment.Left
+    Sub.TextTruncate = Enum.TextTruncate.AtEnd
+    Sub.Parent = Row
 
     local Track = Instance.new("Frame")
     Track.Size = UDim2.fromOffset(38, 20)
@@ -600,106 +616,204 @@ local function createToggle(labelText, subText, getStateFn, setStateFn, order)
         setStateFn(nextVal)
         updateVisual(nextVal)
     end)
+
+    return updateVisual
 end
 
--- Kontrol Utama
+-- Master Toggle
 createToggle(
+    Content,
     "Auto Collect Cangkang",
-    "Ambil hanya rarity yang dicentang",
-    function() return env.Shell_AutoCollect end,
-    function(v) env.Shell_AutoCollect = v end,
+    "Prioritas nilai tertinggi di FruitsSauvages",
+    function() return env.ShellV4_AutoCollect end,
+    function(v) env.ShellV4_AutoCollect = v end,
     10
 )
 
-createToggle(
-    "Strict Shell Keyword",
-    "Wajib mengandung kata Shell/Coquillage",
-    function() return env.Shell_OnlyShellKeyword end,
-    function(v) env.Shell_OnlyShellKeyword = v end,
-    11
-)
+-- ==========================================
+-- KONTROL BATAS NILAI MINIMUM (1 sampai 1B+)
+-- ==========================================
+local MIN_PRESETS = {
+    { label = "ALL",   val = 0 },
+    { label = "1K+",   val = 1e3 },
+    { label = "10K+",  val = 1e4 },
+    { label = "100K+", val = 1e5 },
+    { label = "1M+",   val = 1e6 },
+    { label = "10M+",  val = 1e7 },
+    { label = "100M+", val = 1e8 },
+    { label = "1B+",   val = 1e9 },
+}
 
--- Header Pemisah Daftar Rarity
+local MinCard = Instance.new("Frame")
+MinCard.Size = UDim2.new(1, 0, 0, 62)
+MinCard.BackgroundColor3 = Theme.RowBg
+MinCard.BorderSizePixel = 0
+MinCard.LayoutOrder = 15
+MinCard.Parent = Content
+addCorner(MinCard, 7)
+addStroke(MinCard, Theme.Border, 1)
+
+local MinTitle = Instance.new("TextLabel")
+MinTitle.Size = UDim2.new(1, -16, 0, 18)
+MinTitle.Position = UDim2.fromOffset(8, 4)
+MinTitle.BackgroundTransparency = 1
+MinTitle.Font = Enum.Font.Code
+MinTitle.Text = "MIN NILAI CANGKANG: " .. formatShortValue(env.ShellV4_MinValue)
+MinTitle.TextColor3 = Theme.Text
+MinTitle.TextSize = 10
+MinTitle.TextXAlignment = Enum.TextXAlignment.Left
+MinTitle.Parent = MinCard
+
+local presetBtns = {}
+local function refreshMinDisplay()
+    local cur = tonumber(env.ShellV4_MinValue) or 0
+    MinTitle.Text = "MIN NILAI CANGKANG: " .. (cur <= 0 and "SEMUA (1+)" or (formatShortValue(cur) .. "+"))
+    for _, item in ipairs(presetBtns) do
+        local isSel = (item.val == cur)
+        item.btn.BackgroundColor3 = isSel and Theme.Accent or Theme.ButtonBg
+        item.btn.TextColor3 = isSel and Theme.AccentContrast or Theme.Text
+    end
+end
+
+for idx, p in ipairs(MIN_PRESETS) do
+    local col = (idx - 1) % 4
+    local row = math.floor((idx - 1) / 4)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.25, -5, 0, 16)
+    b.Position = UDim2.new(col * 0.25, 4, 0, 24 + (row * 18))
+    b.BackgroundColor3 = Theme.ButtonBg
+    b.Font = Enum.Font.Code
+    b.Text = p.label
+    b.TextColor3 = Theme.Text
+    b.TextSize = 9
+    b.AutoButtonColor = false
+    b.Parent = MinCard
+    addCorner(b, 4)
+
+    table.insert(presetBtns, { btn = b, val = p.val })
+    b.MouseButton1Click:Connect(function()
+        env.ShellV4_MinValue = p.val
+        refreshMinDisplay()
+    end)
+end
+refreshMinDisplay()
+
+-- ==========================================
+-- DAFTAR CHECKLIST NAMA CANGKANG (DARI DATABASE & MAP)
+-- ==========================================
 local SectionHeader = Instance.new("TextLabel")
 SectionHeader.Size = UDim2.new(1, 0, 0, 18)
 SectionHeader.BackgroundTransparency = 1
 SectionHeader.Font = Enum.Font.Code
-SectionHeader.Text = "  FILTER RARITY CANGKANG (PRIORITAS ATAS)"
+SectionHeader.Text = "  FILTER PER NAMA CANGKANG (TERTINGGI -> TERENDAH)"
 SectionHeader.TextColor3 = Theme.Muted
 SectionHeader.TextSize = 9
 SectionHeader.TextXAlignment = Enum.TextXAlignment.Left
 SectionHeader.LayoutOrder = 20
 SectionHeader.Parent = Content
 
-local rarityList = {
-    { key = "Secret",    label = "Secret / Divine", desc = "Prioritas #1 (Tertinggi)" },
-    { key = "Mythic",    label = "Mythic",          desc = "Prioritas #2" },
-    { key = "Legendary", label = "Legendary",       desc = "Prioritas #3" },
-    { key = "Epic",      label = "Epic",            desc = "Prioritas #4" },
-    { key = "Rare",      label = "Rare",            desc = "Prioritas #5" },
-    { key = "Uncommon",  label = "Uncommon",        desc = "Prioritas #6" },
-    { key = "Common",    label = "Common",          desc = "Prioritas #7 (Terendah)" },
-}
+-- Tombol Select All / Deselect All Nama Cangkang
+local BulkBar = Instance.new("Frame")
+BulkBar.Size = UDim2.new(1, 0, 0, 24)
+BulkBar.BackgroundTransparency = 1
+BulkBar.LayoutOrder = 21
+BulkBar.Parent = Content
 
-for idx, item in ipairs(rarityList) do
-    createToggle(
-        item.label,
-        item.desc,
-        function() return env.Shell_Rarity[item.key] == true end,
-        function(v) env.Shell_Rarity[item.key] = v end,
-        20 + idx
-    )
+local SelectAllBtn = Instance.new("TextButton")
+SelectAllBtn.Size = UDim2.new(0.5, -3, 1, 0)
+SelectAllBtn.Position = UDim2.new(0, 1, 0, 0)
+SelectAllBtn.BackgroundColor3 = Theme.ButtonBg
+SelectAllBtn.Font = Enum.Font.Code
+SelectAllBtn.Text = "CENTANG SEMUA NAMA"
+SelectAllBtn.TextColor3 = Theme.Text
+SelectAllBtn.TextSize = 9
+SelectAllBtn.AutoButtonColor = false
+SelectAllBtn.Parent = BulkBar
+addCorner(SelectAllBtn, 5)
+addStroke(SelectAllBtn, Theme.Border, 1)
+
+local UnselectAllBtn = Instance.new("TextButton")
+UnselectAllBtn.Size = UDim2.new(0.5, -3, 1, 0)
+UnselectAllBtn.Position = UDim2.new(0.5, 2, 0, 0)
+UnselectAllBtn.BackgroundColor3 = Theme.ButtonBg
+UnselectAllBtn.Font = Enum.Font.Code
+UnselectAllBtn.Text = "MATIKAN SEMUA NAMA"
+UnselectAllBtn.TextColor3 = Theme.Text
+UnselectAllBtn.TextSize = 9
+UnselectAllBtn.AutoButtonColor = false
+UnselectAllBtn.Parent = BulkBar
+addCorner(UnselectAllBtn, 5)
+addStroke(UnselectAllBtn, Theme.Border, 1)
+
+local CatalogContainer = Instance.new("Frame")
+CatalogContainer.Size = UDim2.new(1, 0, 0, 0)
+CatalogContainer.AutomaticSize = Enum.AutomaticSize.Y
+CatalogContainer.BackgroundTransparency = 1
+CatalogContainer.LayoutOrder = 22
+CatalogContainer.Parent = Content
+
+local CatalogLayout = Instance.new("UIListLayout")
+CatalogLayout.Padding = UDim.new(0, 5)
+CatalogLayout.SortOrder = Enum.SortOrder.LayoutOrder
+CatalogLayout.Parent = CatalogContainer
+
+local shellToggleUpdaters = {}
+
+local function rebuildCatalogUI()
+    for _, child in ipairs(CatalogContainer:GetChildren()) do
+        if child:IsA("GuiObject") then
+            child:Destroy()
+        end
+    end
+    table.clear(shellToggleUpdaters)
+
+    for idx, entry in ipairs(ShellCatalog) do
+        local subStr = "Nilai: " .. entry.valText
+        if entry.rarity ~= "" then
+            subStr = subStr .. " • " .. entry.rarity
+        end
+
+        local updater = createToggle(
+            CatalogContainer,
+            entry.name,
+            subStr,
+            function() return env.ShellV4_ShellFilter[entry.name] ~= false end,
+            function(v) env.ShellV4_ShellFilter[entry.name] = v end,
+            idx
+        )
+        shellToggleUpdaters[entry.name] = updater
+    end
 end
 
+SelectAllBtn.MouseButton1Click:Connect(function()
+    for _, entry in ipairs(ShellCatalog) do
+        env.ShellV4_ShellFilter[entry.name] = true
+        if shellToggleUpdaters[entry.name] then
+            shellToggleUpdaters[entry.name](true)
+        end
+    end
+end)
+
+UnselectAllBtn.MouseButton1Click:Connect(function()
+    for _, entry in ipairs(ShellCatalog) do
+        env.ShellV4_ShellFilter[entry.name] = false
+        if shellToggleUpdaters[entry.name] then
+            shellToggleUpdaters[entry.name](false)
+        end
+    end
+end)
+
+onNewShellDiscovered = rebuildCatalogUI
+rebuildCatalogUI()
+
 createToggle(
+    Content,
     "Anti AFK",
     "Cegah kick 20 menit",
-    function() return env.Shell_AntiAFK end,
-    function(v) env.Shell_AntiAFK = v end,
+    function() return env.ShellV4_AntiAFK end,
+    function(v) env.ShellV4_AntiAFK = v end,
     50
 )
-
--- Tombol Debug Scan Cangkang di Map (Copy nama asli objek ke clipboard jika diperlukan)
-local ScanBtn = Instance.new("TextButton")
-ScanBtn.Size = UDim2.new(1, 0, 0, 32)
-ScanBtn.BackgroundColor3 = Theme.ButtonBg
-ScanBtn.Font = Enum.Font.Code
-ScanBtn.Text = "COPY NAMA CANGKANG DI MAP (DEBUG)"
-ScanBtn.TextColor3 = Theme.Text
-ScanBtn.TextSize = 10
-ScanBtn.AutoButtonColor = false
-ScanBtn.LayoutOrder = 60
-ScanBtn.Parent = Content
-addCorner(ScanBtn, 7)
-addStroke(ScanBtn, Theme.Border, 1)
-
-ScanBtn.MouseButton1Click:Connect(function()
-    local dump = {"=== DUMP PICKUP & CANGKANG DI MAP ==="}
-    local ignoredTop = {Ennemis = true, ArbresEnclosClient = true, PNJ = true, Terrain = true, Camera = true, MurArene = true}
-    for _, child in ipairs(workspace:GetChildren()) do
-        if (child:IsA("Folder") or child:IsA("Model")) and not ignoredTop[child.Name] and not Players:GetPlayerFromCharacter(child) then
-            for _, d in ipairs(child:GetDescendants()) do
-                if d:IsA("ProximityPrompt") or d:IsA("TouchTransmitter") then
-                    local itm = d.Parent
-                    if itm then
-                        table.insert(dump, child.Name .. " -> " .. extractMetadataText(itm))
-                    end
-                end
-                if #dump >= 45 then break end
-            end
-        end
-        if #dump >= 45 then break end
-    end
-    local txt = table.concat(dump, "\n")
-    local clip = setclipboard or toclipboard or (Clipboard and Clipboard.set)
-    if clip then pcall(clip, txt) end
-    ScanBtn.Text = "TER-COPY (" .. (#dump - 1) .. " ITEM)!"
-    task.delay(2.5, function()
-        if ScanBtn and ScanBtn.Parent then
-            ScanBtn.Text = "COPY NAMA CANGKANG DI MAP (DEBUG)"
-        end
-    end)
-end)
 
 -- Free-Drag 360° untuk Mouse & Touch
 local function makeDraggable(dragHandle, targetFrame)
@@ -780,13 +894,13 @@ local uiAlive = true
 task.spawn(function()
     while uiAlive and ScreenGui.Parent do
         SubtitleLabel.Text = "VOID // ROOT • " .. tostring(currentStatus)
-        StatsText.Text = "Terkumpul: " .. tostring(collectedCount) .. " cangkang"
+        StatsText.Text = "Diambil: " .. tostring(collectedCount) .. " | DB: " .. tostring(#ShellCatalog) .. " jenis"
         task.wait(0.25)
     end
 end)
 
 CloseBtn.MouseButton1Click:Connect(function()
     uiAlive = false
-    env.Shell_AutoCollect = false
+    env.ShellV4_AutoCollect = false
     ScreenGui:Destroy()
 end)
