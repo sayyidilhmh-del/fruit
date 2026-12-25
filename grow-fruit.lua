@@ -1,8 +1,9 @@
 -- ==========================================
--- GROW FRUITS TO FIGHT - V9.1 [SHELL COLLECTOR // VOID ROOT]
--- Fix: Ignore Backpack Inventory + Track Only Newly Picked Wild Shell
+-- GROW FRUITS TO FIGHT - V9.2 [SHELL COLLECTOR // VOID ROOT]
+-- Fix: True >= $1M Price Threshold (Rang >= 10 / Luck >= 100K) + Highest -> Nearest
 -- ==========================================
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ProximityPromptService = game:GetService("ProximityPromptService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
@@ -10,15 +11,16 @@ local VirtualUser = game:GetService("VirtualUser")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
-local MIN_LUCK_1M = 1e6
-local MIN_RANG_1M = 11
+local MIN_PRICE_1M = 1e6   -- Batas bawah mutlak: Harga >= $1,000,000 ($1M)
+local MIN_LUCK_1M  = 1e5   -- Harga $1M di map memiliki atribut Luck >= 100,000 (x100K)
+local MIN_RANG_1M  = 10    -- Rang 1..9 adalah < $1M (White..Frost), Rang >= 10 adalah >= $1M
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
 if env.VOIDROOT_V9_STOP then pcall(env.VOIDROOT_V9_STOP) end
 
 if env.ShellV9_AutoCollect == nil then env.ShellV9_AutoCollect = false end
-if env.ShellV9_MinLuck == nil or env.ShellV9_MinLuck < MIN_LUCK_1M then
-    env.ShellV9_MinLuck = MIN_LUCK_1M
+if env.ShellV9_MinPrice == nil or env.ShellV9_MinPrice < MIN_PRICE_1M then
+    env.ShellV9_MinPrice = MIN_PRICE_1M
 end
 if env.ShellV9_IncludeLowTest == nil then env.ShellV9_IncludeLowTest = false end
 if env.ShellV9_AntiAFK == nil then env.ShellV9_AntiAFK = true end
@@ -84,7 +86,6 @@ local function onNewToolAdded(child)
     if not child:IsA("Tool") then return end
     if ownedTools[child] then return end
 
-    -- Hanya terima sebagai cangkang liar jika muncul dalam jendela waktu pickup FruitsSauvages
     if os.clock() <= wildPickupWindowUntil and isWildCandidateTool(child) then
         activeWildTool = child
     else
@@ -110,7 +111,6 @@ connect(LocalPlayer.CharacterAdded, function(char)
 end)
 bindContainerListeners(LocalPlayer:FindFirstChild("Backpack"))
 
--- Tangkap juga jika pemain mengambil cangkang liar manual sebelum toggle ON
 connect(ProximityPromptService.PromptTriggered, function(prompt, plr)
     if plr == LocalPlayer and prompt then
         local fs = workspace:FindFirstChild("FruitsSauvages")
@@ -240,48 +240,56 @@ local function formatShort(num)
     return tostring(math.floor(num))
 end
 
+-- Database resmi >= $1M (Harga Toko + Atribut Luck + Rang)
 local HIGH_SHELL_DB = {
     Demon = {
         display = "Demon / Cangkang Iblis",
-        luck = 2e12,
-        price = 600e9,
+        luck = 2e12,      -- x2T
+        price = 600e9,    -- $600B
         rarity = "Setan / Demon",
-        rang = 16
+        rang = 17
     },
     Abyss = {
         display = "Abyss / Kerang Jurang",
-        luck = 400e9,
-        price = 150e9,
+        luck = 400e9,     -- x400B
+        price = 150e9,    -- $150B
         rarity = "Teratas / Supreme",
-        rang = 15
+        rang = 16
     },
     Sakura = {
         display = "Sakura / Kerang Sakura",
-        luck = 100e9,
-        price = 40e9,
+        luck = 100e9,     -- x100B
+        price = 40e9,     -- $40B
         rarity = "Teratas / Supreme",
-        rang = 14
+        rang = 15
     },
     Divine = {
         display = "Divine / Kerang Ilahi",
-        luck = 25e9,
-        price = 10e9,
+        luck = 25e9,      -- x25B
+        price = 10e9,     -- $10B
         rarity = "Teratas / Supreme",
-        rang = 13
+        rang = 14
     },
     Galaxy = {
         display = "Galaxy / Cangkang Galaksi",
-        luck = 1e9,
-        price = 1.2e9,
+        luck = 1e9,       -- x1B
+        price = 1.2e9,    -- $1.2B
         rarity = "Ilahi / Divine",
-        rang = 12
+        rang = 13
     },
     Soul = {
         display = "Soul / Kerang Jiwa",
-        luck = 50e6,
-        price = 150e6,
+        luck = 50e6,      -- x50M
+        price = 150e6,    -- $150M
         rarity = "Mistik / Mythic",
-        rang = 11
+        rang = 12
+    },
+    Storm = {
+        display = "Storm / Cangkang Badai",
+        luck = 1e5,       -- x100K
+        price = 1e6,      -- $1M
+        rarity = "Legendaris / Legendary",
+        rang = 10
     },
 }
 
@@ -292,6 +300,7 @@ local ALIAS_TO_ENVELOPPE = {
     ["ilahi"] = "Divine", ["kerang ilahi"] = "Divine", ["cangkang ilahi"] = "Divine", ["godly"] = "Divine",
     ["galaksi"] = "Galaxy", ["cangkang galaksi"] = "Galaxy", ["kerang galaksi"] = "Galaxy",
     ["jiwa"] = "Soul", ["kerang jiwa"] = "Soul", ["cangkang jiwa"] = "Soul",
+    ["badai"] = "Storm", ["cangkang badai"] = "Storm", ["kerang badai"] = "Storm",
 }
 
 local ShellCatalog = {}
@@ -313,8 +322,8 @@ local function registerHighShell(envKey, luckVal, rangVal, rarityStr, customDisp
     local preset = HIGH_SHELL_DB[envKey]
     local finalLuck = math.max(luckVal or 0, preset and preset.luck or MIN_LUCK_1M)
     local finalRang = math.max(rangVal or 0, preset and preset.rang or MIN_RANG_1M)
-    local finalPrice = priceVal or (preset and preset.price) or 0
-    local finalRarity = (preset and preset.rarity) or (rarityStr and rarityStr ~= "" and rarityStr) or "1M+"
+    local finalPrice = math.max(priceVal or 0, preset and preset.price or (finalLuck * 10), MIN_PRICE_1M)
+    local finalRarity = (preset and preset.rarity) or (rarityStr and rarityStr ~= "" and rarityStr) or "$1M+"
     local finalDisplay = customDisplay or (preset and preset.display) or envKey
     local score = (finalRang * 1e18) + finalLuck
 
@@ -323,6 +332,10 @@ local function registerHighShell(envKey, luckVal, rangVal, rarityStr, customDisp
         local changed = false
         if finalLuck > existing.luck then
             existing.luck = finalLuck
+            changed = true
+        end
+        if finalPrice > existing.price then
+            existing.price = finalPrice
             changed = true
         end
         if finalRang > existing.rang then
@@ -370,6 +383,36 @@ for key, data in pairs(HIGH_SHELL_DB) do
     registerHighShell(key, data.luck, data.rang, data.rarity, data.display, data.price, false)
 end
 
+-- Baca harga asli dari FruitConfig jika tersedia
+pcall(function()
+    local fsFolder = ReplicatedStorage:FindFirstChild("FruitSystem")
+    local fcMod = fsFolder and fsFolder:FindFirstChild("FruitConfig")
+    if fcMod and fcMod:IsA("ModuleScript") then
+        local ok, cfg = pcall(require, fcMod)
+        if ok and type(cfg) == "table" then
+            local function scanCfg(tbl, depth)
+                if depth > 3 or type(tbl) ~= "table" then return end
+                for k, v in pairs(tbl) do
+                    if type(v) == "table" then
+                        local rawName = v.Nom or v.Name or (type(k) == "string" and k)
+                        local rawPrice = v.Prix or v.Price or v.Cout or v.Cost or v.Valeur or v.Value
+                        local rawLuck = v.Luck or v.Chance or v.Multiplicateur
+                        local rawRang = v.Rang or v.Rank or v.Order
+                        local pNum = parseNumericValue(rawPrice)
+                        local lNum = parseNumericValue(rawLuck)
+                        local rNum = tonumber(rawRang) or 0
+                        if type(rawName) == "string" and pNum >= MIN_PRICE_1M then
+                            registerHighShell(rawName, lNum, rNum, v.Rarete or v.Rarity, nil, pNum, false)
+                        end
+                        scanCfg(v, depth + 1)
+                    end
+                end
+            end
+            scanCfg(cfg, 1)
+        end
+    end
+end)
+
 -- ==========================================
 -- 4. INSPEKSI OBJEK DI WORKSPACE.FRUITSSAUVAGES
 -- ==========================================
@@ -398,14 +441,31 @@ local function inspectWildShell(shellObj)
         end
     end
 
+    local cat = CatalogByKey[envKey]
     local preset = HIGH_SHELL_DB[envKey]
+
     if preset then
         if luck <= 0 then luck = preset.luck end
         if rang <= 0 then rang = preset.rang end
+    elseif cat then
+        if luck <= 0 then luck = cat.luck end
+        if rang <= 0 then rang = cat.rang end
     end
 
-    local isHighTier = (luck >= MIN_LUCK_1M) or (rang >= MIN_RANG_1M) or (preset ~= nil)
-    local displayName = (preset and preset.display) or envKey
+    -- Estimasi harga toko:
+    -- Di game ini, Luck 100K (Rang 10) = $1,000,000 ($1M), sedangkan Luck <= 10K (Rang 1..9) <= $100K (< $1M)
+    local estPrice = (cat and cat.price)
+        or (preset and preset.price)
+        or (luck > 0 and (luck * 10))
+        or (rang >= MIN_RANG_1M and MIN_PRICE_1M)
+        or 0
+
+    local isHighTier = (estPrice >= MIN_PRICE_1M)
+        or (luck >= MIN_LUCK_1M)
+        or (rang >= MIN_RANG_1M)
+        or (cat ~= nil)
+
+    local displayName = (cat and cat.display) or (preset and preset.display) or envKey
     local score = (rang * 1e18) + luck
 
     return {
@@ -413,6 +473,7 @@ local function inspectWildShell(shellObj)
         display = displayName,
         luck = luck,
         rang = rang,
+        price = estPrice,
         rarete = rarete,
         isHighTier = isHighTier,
         score = score
@@ -448,7 +509,7 @@ local function getBestWildShell()
     local bestDist = math.huge
     local bestShort = "-"
 
-    local minLuckReq = math.max(MIN_LUCK_1M, tonumber(env.ShellV9_MinLuck) or MIN_LUCK_1M)
+    local minPriceReq = math.max(MIN_PRICE_1M, tonumber(env.ShellV9_MinPrice) or MIN_PRICE_1M)
 
     for _, shell in ipairs(children) do
         local anchor = shell:FindFirstChild("Ancre")
@@ -458,27 +519,27 @@ local function getBestWildShell()
             local info = inspectWildShell(shell)
 
             if info.isHighTier then
-                registerHighShell(info.envKey, info.luck, info.rang, info.rarete, info.display, nil, true)
+                registerHighShell(info.envKey, info.luck, info.rang, info.rarete, info.display, info.price, true)
                 eligible += 1
             end
 
             local allowedByTier = info.isHighTier or env.ShellV9_IncludeLowTest
-            local allowedByLuck = (not info.isHighTier) or (info.luck >= minLuckReq)
+            local allowedByPrice = (not info.isHighTier) or (info.price >= minPriceReq)
             local allowedByCheck = (not info.isHighTier) or (env.ShellV9_ShellFilter[info.envKey] ~= false)
 
-            if allowedByTier and allowedByLuck and allowedByCheck and not recentlyClaimed[shell] then
+            if allowedByTier and allowedByPrice and allowedByCheck and not recentlyClaimed[shell] then
                 local dist = (anchor.Position - root.Position).Magnitude
                 if (info.score > bestScore) or (info.score == bestScore and dist < bestDist) then
                     bestScore = info.score
                     bestDist = dist
-                    bestShort = string.format("%s (x%s)", info.envKey, formatShort(info.luck))
+                    bestShort = string.format("%s ($%s)", info.envKey, formatShort(info.price))
                     bestTarget = {
                         shell = shell,
                         anchor = anchor,
                         prompt = prompt,
                         info = info,
                         dist = dist,
-                        label = string.format("%s [R%d | x%s | %dm]", info.envKey, info.rang, formatShort(info.luck), math.floor(dist))
+                        label = string.format("%s [$%s | x%s | %dm]", info.envKey, formatShort(info.price), formatShort(info.luck), math.floor(dist))
                     }
                 end
             end
@@ -499,7 +560,6 @@ local function triggerPrompt(prompt)
     if type(fireproximityprompt) == "function" then
         pcall(fireproximityprompt, prompt)
     end
-    -- Fallback hold jika executor butuh simulasi tahan tombol
     task.defer(function()
         if prompt and prompt.Parent and prompt.Enabled and not hasActiveWildCarry() then
             pcall(function()
@@ -558,7 +618,6 @@ local function executeDeliverToBase()
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (root and hum) then return false end
 
-        -- Selesai jika tool sudah tidak ada atau sudah dipindah game ke dalam Backpack setelah sempat dipegang
         if tool.Parent == nil or (attempts > 1 and tool.Parent ~= char) then
             ownedTools[tool] = true
             activeWildTool = nil
@@ -566,7 +625,6 @@ local function executeDeliverToBase()
             return true
         end
 
-        -- Equip hanya jika tool baru ini masih di Backpack pada awal transisi pickup
         if tool.Parent ~= char and attempts <= 1 then
             pcall(function() hum:EquipTool(tool) end)
         end
@@ -609,7 +667,6 @@ task.spawn(function()
             continue
         end
 
-        -- 1. Jika sedang membawa cangkang baru hasil ambil dari tanah, setor ke Base dulu
         if hasActiveWildCarry() then
             local ok = executeDeliverToBase()
             if ok then
@@ -619,13 +676,12 @@ task.spawn(function()
             continue
         end
 
-        -- 2. Ambil cangkang dari tanah (Rang & Luck tertinggi -> terdekat)
         if target then
             currentStatus = "Ambil: " .. target.label
             executePickup(target)
         else
-            local minReq = math.max(MIN_LUCK_1M, tonumber(env.ShellV9_MinLuck) or MIN_LUCK_1M)
-            currentStatus = string.format("Menunggu 1M+ (x%s+) | Map <1M: %d", formatShort(minReq), mapTotalCount)
+            local minReq = math.max(MIN_PRICE_1M, tonumber(env.ShellV9_MinPrice) or MIN_PRICE_1M)
+            currentStatus = string.format("Menunggu >= $%s | Map: %d", formatShort(minReq), mapTotalCount)
         end
 
         task.wait(0.18)
@@ -644,7 +700,7 @@ connect(LocalPlayer.Idled, function()
 end)
 
 -- ==========================================
--- 7. MONOCHROME UI: VOID // ROOT (V9.1)
+-- 7. MONOCHROME UI: VOID // ROOT (V9.2)
 -- ==========================================
 local Theme = {
     Bg = Color3.fromRGB(14, 14, 16),
@@ -745,7 +801,7 @@ TitleLabel.Size = UDim2.new(1, -96, 0, 18)
 TitleLabel.Position = UDim2.fromOffset(36, 7)
 TitleLabel.BackgroundTransparency = 1
 TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.Text = "Shell Collector V9.1"
+TitleLabel.Text = "Shell Collector V9.2"
 TitleLabel.TextColor3 = Theme.Text
 TitleLabel.TextSize = 13
 TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -872,7 +928,7 @@ StatsText.Size = UDim2.new(1, -20, 1, 0)
 StatsText.Position = UDim2.fromOffset(10, 0)
 StatsText.BackgroundTransparency = 1
 StatsText.Font = Enum.Font.Code
-StatsText.Text = "Setor: 0 | 1M+: 0/0 | Top: -"
+StatsText.Text = "Setor: 0 | $1M+: 0/0 | Top: -"
 StatsText.TextColor3 = Theme.Text
 StatsText.TextSize = 10
 StatsText.TextXAlignment = Enum.TextXAlignment.Left
@@ -953,8 +1009,8 @@ end
 
 createToggle(
     Content,
-    "Auto Collect 1M+ (Highest -> Nearest)",
-    "Ambil dari tanah -> setor Base (tas diabaikan)",
+    "Auto Collect >= $1M (Highest -> Nearest)",
+    "Harga >= $1M (Luck x100K+) -> tertinggi -> terdekat",
     function() return env.ShellV9_AutoCollect end,
     function(v)
         if v then snapshotExistingInventory() end
@@ -965,8 +1021,8 @@ createToggle(
 
 createToggle(
     Content,
-    "Include <1M (Test Mode)",
-    "Ambil Leaf/Coral dari tanah untuk tes cepat",
+    "Include < $1M (White..Frost)",
+    "Ambil juga cangkang murah di bawah $1M",
     function() return env.ShellV9_IncludeLowTest end,
     function(v) env.ShellV9_IncludeLowTest = v end,
     11
@@ -999,13 +1055,14 @@ bindTap(BaseOverrideBtn, function()
     end
 end)
 
+-- Preset Minimum Harga Toko (>= $1M)
 local MIN_PRESETS = {
-    { label = "1M+",   val = 1e6 },
-    { label = "50M+",  val = 50e6 },
-    { label = "1B+",   val = 1e9 },
-    { label = "25B+",  val = 25e9 },
-    { label = "100B+", val = 100e9 },
-    { label = "400B+", val = 400e9 },
+    { label = "$1M+",   val = 1e6 },
+    { label = "$10M+",  val = 10e6 },
+    { label = "$150M+", val = 150e6 },
+    { label = "$1.2B+", val = 1.2e9 },
+    { label = "$10B+",  val = 10e9 },
+    { label = "$150B+", val = 150e9 },
 }
 
 local MinCard = Instance.new("Frame")
@@ -1022,7 +1079,7 @@ MinTitle.Size = UDim2.new(1, -16, 0, 18)
 MinTitle.Position = UDim2.fromOffset(8, 3)
 MinTitle.BackgroundTransparency = 1
 MinTitle.Font = Enum.Font.Code
-MinTitle.Text = "MIN LUCK TARGET: x1M+"
+MinTitle.Text = "MIN HARGA TARGET: $1M+"
 MinTitle.TextColor3 = Theme.Text
 MinTitle.TextSize = 10
 MinTitle.TextXAlignment = Enum.TextXAlignment.Left
@@ -1032,8 +1089,8 @@ local presetBtns = {}
 local shellToggleUpdaters = {}
 
 local function refreshMinDisplay()
-    local cur = math.max(MIN_LUCK_1M, tonumber(env.ShellV9_MinLuck) or MIN_LUCK_1M)
-    MinTitle.Text = "MIN LUCK TARGET: x" .. formatShort(cur) .. "+"
+    local cur = math.max(MIN_PRICE_1M, tonumber(env.ShellV9_MinPrice) or MIN_PRICE_1M)
+    MinTitle.Text = "MIN HARGA TARGET: $" .. formatShort(cur) .. "+"
     for _, item in ipairs(presetBtns) do
         local isSel = (item.val == cur)
         item.btn.BackgroundColor3 = isSel and Theme.Accent or Theme.ButtonBg
@@ -1058,10 +1115,10 @@ for idx, p in ipairs(MIN_PRESETS) do
 
     table.insert(presetBtns, { btn = b, val = p.val })
     bindTap(b, function()
-        env.ShellV9_MinLuck = p.val
+        env.ShellV9_MinPrice = p.val
         refreshMinDisplay()
         for _, entry in ipairs(ShellCatalog) do
-            local match = (p.val <= MIN_LUCK_1M) or (entry.luck >= p.val)
+            local match = (p.val <= MIN_PRICE_1M) or (entry.price >= p.val)
             env.ShellV9_ShellFilter[entry.key] = match
             if shellToggleUpdaters[entry.key] then
                 shellToggleUpdaters[entry.key](match)
@@ -1075,7 +1132,7 @@ local SectionHeader = Instance.new("TextLabel")
 SectionHeader.Size = UDim2.new(1, 0, 0, 18)
 SectionHeader.BackgroundTransparency = 1
 SectionHeader.Font = Enum.Font.Code
-SectionHeader.Text = "  KATALOG 1M+ (EN / ID • TERTINGGI)"
+SectionHeader.Text = "  KATALOG >= $1M (EN / ID • TERTINGGI)"
 SectionHeader.TextColor3 = Theme.Muted
 SectionHeader.TextSize = 9
 SectionHeader.TextXAlignment = Enum.TextXAlignment.Left
@@ -1135,10 +1192,7 @@ local function rebuildCatalogUI()
     table.clear(shellToggleUpdaters)
 
     for idx, entry in ipairs(ShellCatalog) do
-        local subStr = "Luck x" .. formatShort(entry.luck)
-        if entry.price and entry.price > 0 then
-            subStr = subStr .. " | $" .. formatShort(entry.price)
-        end
+        local subStr = string.format("$%s | Luck x%s", formatShort(entry.price), formatShort(entry.luck))
         if entry.rarity ~= "" then
             subStr = subStr .. " • " .. entry.rarity
         end
@@ -1150,8 +1204,8 @@ local function rebuildCatalogUI()
             function() return env.ShellV9_ShellFilter[entry.key] ~= false end,
             function(v)
                 env.ShellV9_ShellFilter[entry.key] = v
-                if v and (tonumber(env.ShellV9_MinLuck) or MIN_LUCK_1M) > entry.luck then
-                    env.ShellV9_MinLuck = MIN_LUCK_1M
+                if v and (tonumber(env.ShellV9_MinPrice) or MIN_PRICE_1M) > entry.price then
+                    env.ShellV9_MinPrice = MIN_PRICE_1M
                     refreshMinDisplay()
                 end
             end,
@@ -1162,7 +1216,7 @@ local function rebuildCatalogUI()
 end
 
 bindTap(SelectAllBtn, function()
-    env.ShellV9_MinLuck = MIN_LUCK_1M
+    env.ShellV9_MinPrice = MIN_PRICE_1M
     refreshMinDisplay()
     for _, entry in ipairs(ShellCatalog) do
         env.ShellV9_ShellFilter[entry.key] = true
@@ -1270,7 +1324,7 @@ end)
 task.spawn(function()
     while alive and ScreenGui.Parent do
         SubtitleLabel.Text = "VOID // ROOT • " .. tostring(currentStatus)
-        StatsText.Text = string.format("Setor: %d | 1M+: %d/%d | Top: %s", deliveredCount, mapEligibleCount, mapTotalCount, topPreviewText)
+        StatsText.Text = string.format("Setor: %d | $1M+: %d/%d | Top: %s", deliveredCount, mapEligibleCount, mapTotalCount, topPreviewText)
         task.wait(0.25)
     end
 end)
