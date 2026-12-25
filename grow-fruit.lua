@@ -1,16 +1,17 @@
 -- ==========================================
--- GROW FRUITS TO FIGHT - V9 [SHELL COLLECTOR // VOID ROOT]
--- Direct Attribute Engine: Enveloppe + Rang + Luck + Chasse (EN + ID)
+-- GROW FRUITS TO FIGHT - V9.1 [SHELL COLLECTOR // VOID ROOT]
+-- Fix: Ignore Backpack Inventory + Track Only Newly Picked Wild Shell
 -- ==========================================
 local Players = game:GetService("Players")
+local ProximityPromptService = game:GetService("ProximityPromptService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
-local MIN_LUCK_1M = 1e6   -- Batas bawah 1M Luck
-local MIN_RANG_1M = 11    -- Rang 1..10 adalah White..Storm (< 1M), Rang >= 11 adalah 1M+
+local MIN_LUCK_1M = 1e6
+local MIN_RANG_1M = 11
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
 if env.VOIDROOT_V9_STOP then pcall(env.VOIDROOT_V9_STOP) end
@@ -40,26 +41,94 @@ local recentlyClaimed = {}
 local manualBaseCFrame = nil
 
 -- ==========================================
--- 1. DETEKSI TOOL LIAR (ATRIBUT CHASSE = TRUE)
+-- 1. ISOLASI TOOL TAS (ANTI-AMBIL DARI BACKPACK)
 -- ==========================================
-local function getCarriedWildShell()
+local ownedTools = setmetatable({}, { __mode = "k" })
+local activeWildTool = nil
+local wildPickupWindowUntil = 0
+
+local function snapshotExistingInventory()
     local char = LocalPlayer.Character
     if char then
         for _, child in ipairs(char:GetChildren()) do
-            if child:IsA("Tool") and child:GetAttribute("Chasse") == true then
-                return child, true
+            if child:IsA("Tool") then
+                ownedTools[child] = true
             end
         end
     end
     local bp = LocalPlayer:FindFirstChild("Backpack")
     if bp then
         for _, child in ipairs(bp:GetChildren()) do
-            if child:IsA("Tool") and child:GetAttribute("Chasse") == true then
-                return child, false
+            if child:IsA("Tool") then
+                ownedTools[child] = true
             end
         end
     end
-    return nil, false
+end
+
+snapshotExistingInventory()
+
+local function isWildCandidateTool(tool)
+    if not (tool and tool:IsA("Tool")) then return false end
+    if ownedTools[tool] then return false end
+    if tool:GetAttribute("Chasse") == true or tool:GetAttribute("Enveloppe") ~= nil then
+        return true
+    end
+    local low = tool.Name:lower()
+    return low:find("shell", 1, true) ~= nil
+        or low:find("kerang", 1, true) ~= nil
+        or low:find("cangkang", 1, true) ~= nil
+end
+
+local function onNewToolAdded(child)
+    if not child:IsA("Tool") then return end
+    if ownedTools[child] then return end
+
+    -- Hanya terima sebagai cangkang liar jika muncul dalam jendela waktu pickup FruitsSauvages
+    if os.clock() <= wildPickupWindowUntil and isWildCandidateTool(child) then
+        activeWildTool = child
+    else
+        ownedTools[child] = true
+    end
+end
+
+local function bindContainerListeners(container)
+    if not container then return end
+    connect(container.ChildAdded, onNewToolAdded)
+end
+
+if LocalPlayer.Character then
+    bindContainerListeners(LocalPlayer.Character)
+end
+connect(LocalPlayer.CharacterAdded, function(char)
+    activeWildTool = nil
+    task.defer(function()
+        snapshotExistingInventory()
+        bindContainerListeners(char)
+        bindContainerListeners(LocalPlayer:FindFirstChild("Backpack"))
+    end)
+end)
+bindContainerListeners(LocalPlayer:FindFirstChild("Backpack"))
+
+-- Tangkap juga jika pemain mengambil cangkang liar manual sebelum toggle ON
+connect(ProximityPromptService.PromptTriggered, function(prompt, plr)
+    if plr == LocalPlayer and prompt then
+        local fs = workspace:FindFirstChild("FruitsSauvages")
+        if fs and prompt:IsDescendantOf(fs) then
+            wildPickupWindowUntil = os.clock() + 2.5
+        end
+    end
+end)
+
+local function hasActiveWildCarry()
+    if not activeWildTool then return false end
+    local char = LocalPlayer.Character
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if activeWildTool.Parent == char or activeWildTool.Parent == bp then
+        return true
+    end
+    activeWildTool = nil
+    return false
 end
 
 -- ==========================================
@@ -171,53 +240,51 @@ local function formatShort(num)
     return tostring(math.floor(num))
 end
 
--- Database 1M+ resmi dari screenshot (EN + ID)
 local HIGH_SHELL_DB = {
     Demon = {
         display = "Demon / Cangkang Iblis",
-        luck = 2e12,      -- x2T
-        price = 600e9,    -- $600B
+        luck = 2e12,
+        price = 600e9,
         rarity = "Setan / Demon",
         rang = 16
     },
     Abyss = {
         display = "Abyss / Kerang Jurang",
-        luck = 400e9,     -- x400B
-        price = 150e9,    -- $150B
+        luck = 400e9,
+        price = 150e9,
         rarity = "Teratas / Supreme",
         rang = 15
     },
     Sakura = {
         display = "Sakura / Kerang Sakura",
-        luck = 100e9,     -- x100B
-        price = 40e9,     -- $40B
+        luck = 100e9,
+        price = 40e9,
         rarity = "Teratas / Supreme",
         rang = 14
     },
     Divine = {
         display = "Divine / Kerang Ilahi",
-        luck = 25e9,      -- x25B
-        price = 10e9,     -- $10B
+        luck = 25e9,
+        price = 10e9,
         rarity = "Teratas / Supreme",
         rang = 13
     },
     Galaxy = {
         display = "Galaxy / Cangkang Galaksi",
-        luck = 1e9,       -- x1B
-        price = 1.2e9,    -- $1.2B
+        luck = 1e9,
+        price = 1.2e9,
         rarity = "Ilahi / Divine",
         rang = 12
     },
     Soul = {
         display = "Soul / Kerang Jiwa",
-        luck = 50e6,      -- x50M
-        price = 150e6,    -- $150M
+        luck = 50e6,
+        price = 150e6,
         rarity = "Mistik / Mythic",
         rang = 11
     },
 }
 
--- Alias Indonesia -> Enveloppe Inggris
 local ALIAS_TO_ENVELOPPE = {
     ["iblis"] = "Demon", ["cangkang iblis"] = "Demon", ["kerang iblis"] = "Demon", ["devil"] = "Demon",
     ["jurang"] = "Abyss", ["kerang jurang"] = "Abyss", ["cangkang jurang"] = "Abyss",
@@ -307,7 +374,6 @@ end
 -- 4. INSPEKSI OBJEK DI WORKSPACE.FRUITSSAUVAGES
 -- ==========================================
 local function inspectWildShell(shellObj)
-    -- 1. Baca langsung atribut asli game: Enveloppe, Luck, Rang, Rarete
     local rawEnv = shellObj:GetAttribute("Enveloppe")
     local rawLuck = shellObj:GetAttribute("Luck")
     local rawRang = shellObj:GetAttribute("Rang")
@@ -323,7 +389,6 @@ local function inspectWildShell(shellObj)
     local rang = tonumber(rawRang) or 0
     local rarete = type(rawRarete) == "string" and rawRarete or ""
 
-    -- 2. Fallback ke EtiquetteEnv.Luck jika atribut belum ter-replikasi
     local anchor = shellObj:FindFirstChild("Ancre")
     if luck <= 0 and anchor then
         local etiq = anchor:FindFirstChild("EtiquetteEnv")
@@ -333,7 +398,6 @@ local function inspectWildShell(shellObj)
         end
     end
 
-    -- 3. Lengkapi dari preset jika cangkang termasuk 1M+ yang dikenal
     local preset = HIGH_SHELL_DB[envKey]
     if preset then
         if luck <= 0 then luck = preset.luck end
@@ -404,8 +468,6 @@ local function getBestWildShell()
 
             if allowedByTier and allowedByLuck and allowedByCheck and not recentlyClaimed[shell] then
                 local dist = (anchor.Position - root.Position).Magnitude
-                -- 1. Prioritas utama: Rang & Luck tertinggi (score > bestScore)
-                -- 2. Jika Rang & Luck sama persis (score == bestScore), pilih yang terdekat (dist < bestDist)
                 if (info.score > bestScore) or (info.score == bestScore and dist < bestDist) then
                     bestScore = info.score
                     bestDist = dist
@@ -430,19 +492,23 @@ local function getBestWildShell()
 end
 
 -- ==========================================
--- 5. PICKUP (RAMASSER) & SETOR KE PLOT BASE
+-- 5. PICKUP DARI TANAH (RAMASSER) & SETOR KE PLOT BASE
 -- ==========================================
 local function triggerPrompt(prompt)
     if not (prompt and prompt.Parent and prompt.Enabled) then return end
     if type(fireproximityprompt) == "function" then
         pcall(fireproximityprompt, prompt)
-    else
-        pcall(function()
-            prompt:InputHoldBegin()
-            task.wait((prompt.HoldDuration or 0.4) + 0.08)
-            prompt:InputHoldEnd()
-        end)
     end
+    -- Fallback hold jika executor butuh simulasi tahan tombol
+    task.defer(function()
+        if prompt and prompt.Parent and prompt.Enabled and not hasActiveWildCarry() then
+            pcall(function()
+                prompt:InputHoldBegin()
+                task.wait((prompt.HoldDuration or 0.45) + 0.08)
+                prompt:InputHoldEnd()
+            end)
+        end
+    end)
 end
 
 local function executePickup(target)
@@ -450,25 +516,28 @@ local function executePickup(target)
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not (root and target and target.anchor and target.anchor.Parent) then return false end
 
+    snapshotExistingInventory()
+    activeWildTool = nil
+
     root.CFrame = CFrame.new(target.anchor.Position + Vector3.new(0, 2.2, 0))
     root.AssemblyLinearVelocity = Vector3.zero
     root.AssemblyAngularVelocity = Vector3.zero
     task.wait(0.15)
 
+    local holdTime = (target.prompt.HoldDuration or 0.45)
+    wildPickupWindowUntil = os.clock() + holdTime + 1.2
     triggerPrompt(target.prompt)
-    recentlyClaimed[target.shell] = os.clock() + 3.5
+    recentlyClaimed[target.shell] = os.clock() + 4.0
 
-    -- Tunggu sampai Tool beratribut Chasse = true masuk ke Backpack atau Character
-    local deadline = os.clock() + math.max(1.0, (target.prompt.HoldDuration or 0.4) + 0.65)
+    local deadline = os.clock() + holdTime + 1.0
     while os.clock() < deadline and env.ShellV9_AutoCollect do
-        local tool = getCarriedWildShell()
-        if tool then
+        if hasActiveWildCarry() then
             return true
         end
         task.wait(0.05)
     end
 
-    return getCarriedWildShell() ~= nil
+    return hasActiveWildCarry()
 end
 
 local function executeDeliverToBase()
@@ -479,21 +548,26 @@ local function executeDeliverToBase()
         return false
     end
 
+    local tool = activeWildTool
+    if not tool then return true end
+
     local attempts = 0
     while alive and env.ShellV9_AutoCollect and attempts < 14 do
-        local tool, isEquipped = getCarriedWildShell()
-        if not tool then
-            deliveredCount += 1
-            return true
-        end
-
         local char = LocalPlayer.Character
         local root = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (root and hum) then return false end
 
-        -- Pastikan tool terpasang di tangan jika sempat masuk Backpack dulu
-        if not isEquipped then
+        -- Selesai jika tool sudah tidak ada atau sudah dipindah game ke dalam Backpack setelah sempat dipegang
+        if tool.Parent == nil or (attempts > 1 and tool.Parent ~= char) then
+            ownedTools[tool] = true
+            activeWildTool = nil
+            deliveredCount += 1
+            return true
+        end
+
+        -- Equip hanya jika tool baru ini masih di Backpack pada awal transisi pickup
+        if tool.Parent ~= char and attempts <= 1 then
             pcall(function() hum:EquipTool(tool) end)
         end
 
@@ -511,7 +585,11 @@ local function executeDeliverToBase()
         task.wait(0.25)
     end
 
-    return getCarriedWildShell() == nil
+    if tool then
+        ownedTools[tool] = true
+    end
+    activeWildTool = nil
+    return true
 end
 
 task.spawn(function()
@@ -531,9 +609,8 @@ task.spawn(function()
             continue
         end
 
-        -- 1. Jika sedang memegang cangkang liar (Chasse = true), selesaikan setor ke Base dulu!
-        local carried = getCarriedWildShell()
-        if carried then
+        -- 1. Jika sedang membawa cangkang baru hasil ambil dari tanah, setor ke Base dulu
+        if hasActiveWildCarry() then
             local ok = executeDeliverToBase()
             if ok then
                 currentStatus = "Tersimpan di Base!"
@@ -542,7 +619,7 @@ task.spawn(function()
             continue
         end
 
-        -- 2. Ambil cangkang dengan Rang & Luck tertinggi -> terdekat
+        -- 2. Ambil cangkang dari tanah (Rang & Luck tertinggi -> terdekat)
         if target then
             currentStatus = "Ambil: " .. target.label
             executePickup(target)
@@ -567,7 +644,7 @@ connect(LocalPlayer.Idled, function()
 end)
 
 -- ==========================================
--- 7. MONOCHROME UI: VOID // ROOT (V9)
+-- 7. MONOCHROME UI: VOID // ROOT (V9.1)
 -- ==========================================
 local Theme = {
     Bg = Color3.fromRGB(14, 14, 16),
@@ -668,7 +745,7 @@ TitleLabel.Size = UDim2.new(1, -96, 0, 18)
 TitleLabel.Position = UDim2.fromOffset(36, 7)
 TitleLabel.BackgroundTransparency = 1
 TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.Text = "Shell Collector V9"
+TitleLabel.Text = "Shell Collector V9.1"
 TitleLabel.TextColor3 = Theme.Text
 TitleLabel.TextSize = 13
 TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -877,16 +954,19 @@ end
 createToggle(
     Content,
     "Auto Collect 1M+ (Highest -> Nearest)",
-    "Rang & Luck tertinggi -> terdekat -> Base",
+    "Ambil dari tanah -> setor Base (tas diabaikan)",
     function() return env.ShellV9_AutoCollect end,
-    function(v) env.ShellV9_AutoCollect = v end,
+    function(v)
+        if v then snapshotExistingInventory() end
+        env.ShellV9_AutoCollect = v
+    end,
     10
 )
 
 createToggle(
     Content,
     "Include <1M (Test Mode)",
-    "Ambil Leaf/Coral juga untuk tes cepat",
+    "Ambil Leaf/Coral dari tanah untuk tes cepat",
     function() return env.ShellV9_IncludeLowTest end,
     function(v) env.ShellV9_IncludeLowTest = v end,
     11
@@ -919,7 +999,6 @@ bindTap(BaseOverrideBtn, function()
     end
 end)
 
--- Preset Minimum Luck (Sesuai Atribut Luck Asli di Game)
 local MIN_PRESETS = {
     { label = "1M+",   val = 1e6 },
     { label = "50M+",  val = 50e6 },
@@ -992,7 +1071,6 @@ for idx, p in ipairs(MIN_PRESETS) do
 end
 refreshMinDisplay()
 
--- Katalog 1M+ Bilingual (EN + ID)
 local SectionHeader = Instance.new("TextLabel")
 SectionHeader.Size = UDim2.new(1, 0, 0, 18)
 SectionHeader.BackgroundTransparency = 1
@@ -1115,7 +1193,6 @@ createToggle(
     50
 )
 
--- Free-Drag 360° untuk Mouse & Touch
 local function makeDraggable(dragHandle, targetFrame)
     local dragging = false
     local activeInput = nil
