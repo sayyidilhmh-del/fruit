@@ -1,6 +1,6 @@
 -- ==========================================
--- GROW FRUITS TO FIGHT - V10 [SHELL COLLECTOR // VOID ROOT]
--- Alur: Rarity Tertinggi (>= 1M) -> Terdekat -> Setor Plot Base (Sequential Lock)
+-- GROW FRUITS TO FIGHT - V8.1 [SHELL COLLECTOR // VOID ROOT]
+-- Base: Logic V8 + Filter >= 1M + Real-Time Refresh + Highest Rarity -> Nearest
 -- ==========================================
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -11,62 +11,51 @@ local VirtualUser = game:GetService("VirtualUser")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
-local MIN_FLOOR = 1e6 -- Hanya 1M ke atas
+local MIN_FLOOR = 1e6 -- Batas bawah mutlak: 1M
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
-if env.ShellV10_AutoCollect == nil then env.ShellV10_AutoCollect = false end
-if env.ShellV10_MinValue == nil or env.ShellV10_MinValue < MIN_FLOOR then
-    env.ShellV10_MinValue = MIN_FLOOR
+if env.ShellV8_AutoCollect == nil then env.ShellV8_AutoCollect = false end
+if env.ShellV8_MinValue == nil or env.ShellV8_MinValue < MIN_FLOOR then
+    env.ShellV8_MinValue = MIN_FLOOR
 end
-if env.ShellV10_AntiAFK == nil then env.ShellV10_AntiAFK = true end
-if env.ShellV10_ShellFilter == nil then env.ShellV10_ShellFilter = {} end
+if env.ShellV8_AntiAFK == nil then env.ShellV8_AntiAFK = true end
+if env.ShellV8_ShellFilter == nil then env.ShellV8_ShellFilter = {} end
 
 local currentStatus = "Idle"
 local topPreviewText = "-"
 local deliveredCount = 0
-local liveHighCount = 0
 local recentlyClaimed = {}
 local activeWildTool = nil
-local expectingWildUntil = 0
-local wildDeliveryDeadline = 0
+local wildPickupDeadline = 0
 local manualBaseCFrame = nil
+local manualExpectUntil = 0
 
--- ==========================================
--- 1. PELACAK CANGKANG LIAR YANG SEDANG DIBAWA (ANTI-LOOP)
--- ==========================================
+-- Tangkap jika pemain sudah terlanjur mengambil cangkang liar manual sebelum toggle dinyalakan
 ProximityPromptService.PromptTriggered:Connect(function(prompt, plr)
-    if plr == LocalPlayer and prompt then
+    if plr == LocalPlayer and not env.ShellV8_AutoCollect and prompt then
         local fs = workspace:FindFirstChild("FruitsSauvages")
         if fs and prompt:IsDescendantOf(fs) then
-            expectingWildUntil = os.clock() + 2.0
+            manualExpectUntil = os.clock() + 2.0
         end
     end
 end)
 
-local function bindCharacterTracker(char)
+local function hookManualCarry(char)
     if not char then return end
     char.ChildAdded:Connect(function(child)
         if child:IsA("Tool") and child.Name:lower():find("shell") then
-            if os.clock() <= expectingWildUntil then
+            if os.clock() <= manualExpectUntil and not activeWildTool then
                 activeWildTool = child
-                wildDeliveryDeadline = os.clock() + 8
+                wildPickupDeadline = os.clock() + 7
             end
         end
     end)
-    char.ChildRemoved:Connect(function(child)
-        if child == activeWildTool then
-            activeWildTool = nil
-        end
-    end)
 end
-
-if LocalPlayer.Character then
-    bindCharacterTracker(LocalPlayer.Character)
-end
-LocalPlayer.CharacterAdded:Connect(bindCharacterTracker)
+if LocalPlayer.Character then hookManualCarry(LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(hookManualCarry)
 
 -- ==========================================
--- 2. AUTO-DETECT BASE PLOT (WORKSPACE.MAP.LOBBY.PLOTS)
+-- 1. AUTO-DETECT BASE PLOT (WORKSPACE.MAP.LOBBY.PLOTS)
 -- ==========================================
 local function getMyPlotCFrame()
     if manualBaseCFrame then
@@ -123,7 +112,7 @@ local function getMyPlotCFrame()
 end
 
 -- ==========================================
--- 3. PARSER & FORMATTER NILAI ANGKA (ANTI-TIMER FALSE MATCH)
+-- 2. PARSER & FORMATTER NILAI ANGKA
 -- ==========================================
 local SUFFIX_MULT = {
     k = 1e3,
@@ -139,25 +128,22 @@ local function parseNumericValue(raw)
     if type(raw) ~= "string" then return 0 end
 
     local cleaned = raw:gsub(",", ""):gsub("%s+", ""):lower()
-    -- Abaikan format timer despawn (contoh: "45s", "01:20")
     if cleaned:find(":") or cleaned:match("^%d+s$") then
         return 0
     end
 
-    local bestParsed = 0
-    for numStr, suffix in cleaned:gmatch("([%d%.]+)([kmbtq]?[ai]?)") do
-        local num = tonumber(numStr)
-        if num then
-            local val = num
-            if suffix ~= "" and SUFFIX_MULT[suffix] then
-                val = num * SUFFIX_MULT[suffix]
-            end
-            if val > bestParsed then
-                bestParsed = val
-            end
-        end
+    local numStr, suffix = cleaned:match("([%d%.]+)([kmbtq][ai]?)")
+    if not numStr then
+        numStr = cleaned:match("([%d%.]+)")
+        suffix = ""
     end
-    return bestParsed
+    local num = tonumber(numStr)
+    if not num then return 0 end
+
+    if suffix and suffix ~= "" and SUFFIX_MULT[suffix] then
+        return num * SUFFIX_MULT[suffix]
+    end
+    return num
 end
 
 local function trimZeros(str)
@@ -165,7 +151,7 @@ local function trimZeros(str)
 end
 
 local function formatShortValue(num)
-    if not num or num <= 0 then return "?" end
+    if not num or num <= 0 then return "1M+ (?)" end
     if num >= 1e15 then return trimZeros(string.format("%.2f", num / 1e15)) .. "Qa" end
     if num >= 1e12 then return trimZeros(string.format("%.2f", num / 1e12)) .. "T" end
     if num >= 1e9  then return trimZeros(string.format("%.2f", num / 1e9)) .. "B" end
@@ -175,23 +161,52 @@ local function formatShortValue(num)
 end
 
 -- ==========================================
--- 4. KATALOG REAL-TIME KHUSUS 1M+ (TERBESAR DI ATAS)
+-- 3. KATALOG KHUSUS 1M+ (BUANG SEMUA < 1M)
 -- ==========================================
 local ShellCatalog = {}
 local CatalogByName = {}
+local LowTierBlacklist = {} -- Menyimpan cangkang yang terkonfirmasi < 1M
 local onCatalogUpdated = nil
+
+local LOW_TIER_SEEDS = {
+    ["White"] = 1, ["Sprout"] = 3, ["Leaf"] = 10, ["Coral"] = 30,
+    ["Dew"] = 100, ["Jade"] = 300, ["Amber"] = 1000, ["Ruby"] = 3000,
+    ["Frost"] = 10000, ["Storm"] = 100000
+}
+for name, val in pairs(LOW_TIER_SEEDS) do
+    LowTierBlacklist[name:lower()] = val
+end
+
+local function sortCatalog()
+    table.sort(ShellCatalog, function(a, b)
+        if a.value ~= b.value then
+            return a.value > b.value
+        end
+        return a.name < b.name
+    end)
+end
 
 local function registerShellEntry(name, numericVal, rarityStr, triggerUI)
     if type(name) ~= "string" or name == "" then return end
-    if (numericVal or 0) < MIN_FLOOR then return end
-
     local cleanName = name:gsub("%s+[Ss]hell$", "")
+    local lowKey = cleanName:lower()
+
+    -- Jika terkonfirmasi bernilai di bawah 1M (> 0 dan < 1M), masukkan blacklist & abaikan
+    if numericVal and numericVal > 0 and numericVal < MIN_FLOOR then
+        LowTierBlacklist[lowKey] = numericVal
+        return
+    end
+    if LowTierBlacklist[lowKey] then
+        return
+    end
+
+    local effectiveVal = (numericVal and numericVal >= MIN_FLOOR) and numericVal or 0
     local existing = CatalogByName[cleanName]
     if existing then
         local changed = false
-        if numericVal > existing.value then
-            existing.value = numericVal
-            existing.valText = formatShortValue(numericVal)
+        if effectiveVal > existing.value then
+            existing.value = effectiveVal
+            existing.valText = formatShortValue(effectiveVal)
             changed = true
         end
         if rarityStr and rarityStr ~= "" and existing.rarity ~= tostring(rarityStr) then
@@ -199,10 +214,7 @@ local function registerShellEntry(name, numericVal, rarityStr, triggerUI)
             changed = true
         end
         if changed then
-            table.sort(ShellCatalog, function(a, b)
-                if a.value ~= b.value then return a.value > b.value end
-                return a.name < b.name
-            end)
+            sortCatalog()
             if triggerUI and onCatalogUpdated then
                 task.spawn(onCatalogUpdated)
             end
@@ -212,29 +224,25 @@ local function registerShellEntry(name, numericVal, rarityStr, triggerUI)
 
     local entry = {
         name = cleanName,
-        value = numericVal,
-        valText = formatShortValue(numericVal),
+        value = effectiveVal,
+        valText = formatShortValue(effectiveVal),
         rarity = tostring(rarityStr or "")
     }
     CatalogByName[cleanName] = entry
     table.insert(ShellCatalog, entry)
 
-    if env.ShellV10_ShellFilter[cleanName] == nil then
-        env.ShellV10_ShellFilter[cleanName] = (numericVal >= (tonumber(env.ShellV10_MinValue) or MIN_FLOOR))
+    if env.ShellV8_ShellFilter[cleanName] == nil then
+        env.ShellV8_ShellFilter[cleanName] = true
     end
 
-    table.sort(ShellCatalog, function(a, b)
-        if a.value ~= b.value then
-            return a.value > b.value
-        end
-        return a.name < b.name
-    end)
+    sortCatalog()
 
     if triggerUI and onCatalogUpdated then
         task.spawn(onCatalogUpdated)
     end
 end
 
+-- Seed default >= 1M
 registerShellEntry("Blaze", 1e6, "", false)
 
 local function loadDatabaseFromFruitConfig()
@@ -246,25 +254,19 @@ local function loadDatabaseFromFruitConfig()
     if not (ok and type(data) == "table") then return end
 
     local function scanTable(tbl, depth)
-        if depth > 3 then return end
+        if depth > 5 then return end
         for k, v in pairs(tbl) do
             if type(v) == "table" then
+                local rawVal = v.Valeur or v.Value or v.Prix or v.Price or v.Gain or v.Argent or v.Reward or v.Montant
+                local rawRar = v.Rarete or v.Rarity or v.Tier or v.Classe
                 local itemName = (type(v.Nom) == "string" and v.Nom)
                     or (type(v.Name) == "string" and v.Name)
                     or (type(k) == "string" and k)
                     or nil
-                local rawRar = v.Rarete or v.Rarity or v.Tier or v.Classe
 
-                local maxFieldVal = 0
-                for _, fv in pairs(v) do
-                    local parsed = parseNumericValue(fv)
-                    if parsed > maxFieldVal then
-                        maxFieldVal = parsed
-                    end
-                end
-
-                if itemName and maxFieldVal >= MIN_FLOOR then
-                    registerShellEntry(itemName, maxFieldVal, rawRar, false)
+                local numVal = parseNumericValue(rawVal)
+                if itemName and numVal > 0 then
+                    registerShellEntry(itemName, numVal, rawRar, false)
                 else
                     scanTable(v, depth + 1)
                 end
@@ -277,43 +279,31 @@ end
 
 loadDatabaseFromFruitConfig()
 
--- Ambil nilai TERBESAR dari semua TextLabel, Attribute, & Catalog pada cangkang
 local function extractLiveShellValue(shellObj)
     local cleanName = shellObj.Name:gsub("%s+[Ss]hell$", "")
     local cat = CatalogByName[cleanName]
-    local maxVal = (cat and cat.value) or 0
+    local bestFound = (cat and cat.value) or 0
 
     for _, d in ipairs(shellObj:GetDescendants()) do
         if d:IsA("TextLabel") and d.Text ~= "" then
             local parsed = parseNumericValue(d.Text)
-            if parsed > maxVal then
-                maxVal = parsed
+            if parsed > bestFound then
+                bestFound = parsed
             end
         end
     end
-
     for _, v in pairs(shellObj:GetAttributes()) do
         local parsed = parseNumericValue(v)
-        if parsed > maxVal then
-            maxVal = parsed
+        if parsed > bestFound then
+            bestFound = parsed
         end
     end
 
-    local anchor = shellObj:FindFirstChild("Ancre")
-    if anchor then
-        for _, v in pairs(anchor:GetAttributes()) do
-            local parsed = parseNumericValue(v)
-            if parsed > maxVal then
-                maxVal = parsed
-            end
-        end
-    end
-
-    return maxVal, formatShortValue(maxVal)
+    return bestFound, formatShortValue(bestFound)
 end
 
 -- ==========================================
--- 5. TARGETING: RARITY TERTINGGI -> JARAK TERDEKAT
+-- 4. DETEKSI CANGKANG LIAR (TERBESAR >= 1M -> TERDEKAT)
 -- ==========================================
 local function getShellAnchorAndPrompt(shellObj)
     if not (shellObj and shellObj.Parent) then return nil, nil end
@@ -335,10 +325,9 @@ local function getShellAnchorAndPrompt(shellObj)
     return nil, nil
 end
 
-local function findBestTarget()
+local function getBestWildShell()
     local fs = workspace:FindFirstChild("FruitsSauvages")
     if not fs then
-        liveHighCount = 0
         topPreviewText = "-"
         return nil
     end
@@ -354,65 +343,69 @@ local function findBestTarget()
         end
     end
 
-    local minReq = math.max(MIN_FLOOR, tonumber(env.ShellV10_MinValue) or MIN_FLOOR)
-    local count1M = 0
     local bestShell, bestAnchor, bestPrompt = nil, nil, nil
-    local bestVal = -1
+    local bestRankVal = -1
     local bestDist = math.huge
-    local bestName = ""
-    local bestValStr = ""
+    local bestLabel = ""
+    local bestShortPreview = "-"
+
+    local minReq = math.max(MIN_FLOOR, tonumber(env.ShellV8_MinValue) or MIN_FLOOR)
 
     for _, shell in ipairs(fs:GetChildren()) do
         local anchor, prompt = getShellAnchorAndPrompt(shell)
         if anchor and prompt and prompt.Enabled then
             local cleanName = shell.Name:gsub("%s+[Ss]hell$", "")
+            local lowKey = cleanName:lower()
             local numVal, valStr = extractLiveShellValue(shell)
 
-            if numVal >= MIN_FLOOR then
-                count1M += 1
-                registerShellEntry(cleanName, numVal, "", true)
+            -- Abaikan semua cangkang di bawah 1M
+            if LowTierBlacklist[lowKey] or (numVal > 0 and numVal < MIN_FLOOR) then
+                LowTierBlacklist[lowKey] = numVal
+                continue
             end
 
-            if not recentlyClaimed[shell] and numVal >= minReq then
-                local nameAllowed = (env.ShellV10_ShellFilter[cleanName] ~= false)
-                if nameAllowed then
+            -- Daftarkan otomatis ke katalog 1M+ secara real-time
+            registerShellEntry(cleanName, numVal, "", true)
+
+            if not recentlyClaimed[shell] then
+                local nameAllowed = (env.ShellV8_ShellFilter[cleanName] ~= false)
+                -- Jika nilai tidak terbaca angka (0) tapi lolos blacklist < 1M, anggap minimal 1M agar tetap terambil
+                local rankVal = (numVal >= MIN_FLOOR) and numVal or MIN_FLOOR
+                local valueAllowed = (rankVal >= minReq)
+
+                if nameAllowed and valueAllowed then
                     local dist = (anchor.Position - root.Position).Magnitude
-                    -- ATURAN UTAMA:
-                    -- 1. Rarity/nilai lebih tinggi selalu menang (numVal > bestVal)
-                    -- 2. Jika rarity/nilai sama persis (numVal == bestVal), pilih yang terdekat (dist < bestDist)
-                    if (numVal > bestVal) or (numVal == bestVal and dist < bestDist) then
-                        bestVal = numVal
+                    -- 1. Dahulukan rarity/nilai terbesar
+                    -- 2. Jika nilai sama, dahulukan yang jaraknya terdekat
+                    if (rankVal > bestRankVal) or (rankVal == bestRankVal and dist < bestDist) then
+                        bestRankVal = rankVal
                         bestDist = dist
                         bestShell = shell
                         bestAnchor = anchor
                         bestPrompt = prompt
-                        bestName = cleanName
-                        bestValStr = valStr
+                        bestLabel = string.format("%s (%s | %dm)", cleanName, valStr, math.floor(dist))
+                        bestShortPreview = string.format("%s (%s)", cleanName, valStr)
                     end
                 end
             end
         end
     end
 
-    liveHighCount = count1M
+    topPreviewText = bestShortPreview
 
     if bestShell and bestAnchor and bestPrompt then
-        local label = string.format("%s (%s | %dm)", bestName, bestValStr, math.floor(bestDist))
-        topPreviewText = string.format("%s (%s)", bestName, bestValStr)
         return {
             shell = bestShell,
             anchor = bestAnchor,
             prompt = bestPrompt,
-            label = label
+            label = bestLabel
         }
     end
-
-    topPreviewText = "-"
     return nil
 end
 
 -- ==========================================
--- 6. EKSEKUSI SIKLUS TUNGGAL (SEQUENTIAL LOCK)
+-- 5. WORKER V8: SELESAIKAN CARRY -> PICKUP -> DELIVER KE PLOT BASE
 -- ==========================================
 local function triggerRamasser(prompt)
     if not (prompt and prompt.Parent and prompt.Enabled) then return end
@@ -451,11 +444,10 @@ local function executePickup(target)
     root.AssemblyAngularVelocity = Vector3.zero
     task.wait(0.12)
 
-    expectingWildUntil = os.clock() + 2.0
     triggerRamasser(target.prompt)
     recentlyClaimed[target.shell] = os.clock() + 3
 
-    local waitUntil = os.clock() + 0.5
+    local waitUntil = os.clock() + 0.45
     while os.clock() < waitUntil and not capturedTool do
         task.wait(0.03)
     end
@@ -463,7 +455,7 @@ local function executePickup(target)
 
     if capturedTool and capturedTool.Parent == char then
         activeWildTool = capturedTool
-        wildDeliveryDeadline = os.clock() + 8
+        wildPickupDeadline = os.clock() + 6
         return true
     end
 
@@ -475,7 +467,7 @@ local function executeDeliverToBase()
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not root then return false end
 
-    if not (activeWildTool and activeWildTool.Parent == char) or os.clock() > wildDeliveryDeadline then
+    if not (activeWildTool and activeWildTool.Parent == char) or os.clock() > wildPickupDeadline then
         activeWildTool = nil
         return true
     end
@@ -483,7 +475,7 @@ local function executeDeliverToBase()
     local baseCF = getMyPlotCFrame()
     if not baseCF then
         currentStatus = "Plot Base tidak ditemukan!"
-        task.wait(0.4)
+        task.wait(0.5)
         return false
     end
 
@@ -492,7 +484,7 @@ local function executeDeliverToBase()
     root.CFrame = baseCF * CFrame.new(jitterX, 0, jitterZ)
     root.AssemblyLinearVelocity = Vector3.zero
     root.AssemblyAngularVelocity = Vector3.zero
-    task.wait(0.16)
+    task.wait(0.18)
 
     if not (activeWildTool and activeWildTool.Parent == char) then
         activeWildTool = nil
@@ -503,64 +495,52 @@ local function executeDeliverToBase()
     return false
 end
 
--- Single Sequential Worker (tidak pernah menumpuk proses)
-local isWorkerBusy = false
 task.spawn(function()
     while task.wait(0.18) do
-        if isWorkerBusy then continue end
-        isWorkerBusy = true
+        local target = getBestWildShell()
 
-        local ok, err = pcall(function()
-            local topTarget = findBestTarget()
-
-            if not env.ShellV10_AutoCollect then
-                currentStatus = "Idle"
-                return
-            end
-
-            local char = LocalPlayer.Character
-            if not (char and char:FindFirstChild("HumanoidRootPart")) then
-                return
-            end
-
-            -- 1. Jika sedang membawa cangkang liar, selesaikan pengantaran ke Base dulu!
-            if activeWildTool then
-                if activeWildTool.Parent == char and os.clock() <= wildDeliveryDeadline then
-                    currentStatus = "Setor Base: " .. activeWildTool.Name
-                    local done = executeDeliverToBase()
-                    if done then
-                        currentStatus = "Tersimpan di Base!"
-                    end
-                    return
-                else
-                    activeWildTool = nil
-                end
-            end
-
-            -- 2. Cari rarity tertinggi -> terdekat, lalu ambil
-            if topTarget then
-                currentStatus = "Ambil: " .. topTarget.label
-                executePickup(topTarget)
-            else
-                local minReq = math.max(MIN_FLOOR, tonumber(env.ShellV10_MinValue) or MIN_FLOOR)
-                currentStatus = "Menunggu >= " .. formatShortValue(minReq)
-            end
-        end)
-
-        if not ok then
-            warn("[ShellCollectorV10]", err)
+        if not env.ShellV8_AutoCollect then
+            currentStatus = "Idle"
+            continue
         end
-        isWorkerBusy = false
+
+        local char = LocalPlayer.Character
+        if not (char and char:FindFirstChild("HumanoidRootPart")) then
+            continue
+        end
+
+        -- 1. Jika sudah terlanjur membawa cangkang liar, selesaikan pengantaran ke Base dulu!
+        if activeWildTool then
+            if activeWildTool.Parent == char and os.clock() <= wildPickupDeadline then
+                currentStatus = "Ke Base: " .. activeWildTool.Name
+                local done = executeDeliverToBase()
+                if done then
+                    currentStatus = "Tersimpan di Base!"
+                end
+                continue
+            else
+                activeWildTool = nil
+            end
+        end
+
+        -- 2. Ambil cangkang dengan rarity terbesar -> terdekat
+        if target then
+            currentStatus = "Ambil: " .. target.label
+            executePickup(target)
+        else
+            local minReq = math.max(MIN_FLOOR, tonumber(env.ShellV8_MinValue) or MIN_FLOOR)
+            currentStatus = "Menunggu >= " .. formatShortValue(minReq)
+        end
     end
 end)
 
 -- ==========================================
--- 7. ANTI-AFK
+-- 6. ANTI-AFK
 -- ==========================================
-if not env._GFFShellV10AntiAFK then
-    env._GFFShellV10AntiAFK = true
+if not env._GFFShellV8AntiAFK then
+    env._GFFShellV8AntiAFK = true
     LocalPlayer.Idled:Connect(function()
-        if not env.ShellV10_AntiAFK then return end
+        if not env.ShellV8_AntiAFK then return end
         pcall(function()
             VirtualUser:CaptureController()
             VirtualUser:ClickButton2(Vector2.new())
@@ -569,7 +549,7 @@ if not env._GFFShellV10AntiAFK then
 end
 
 -- ==========================================
--- 8. MONOCHROME UI: VOID // ROOT (V10)
+-- 7. MONOCHROME UI: VOID // ROOT (V8.1 - 1M+ ONLY)
 -- ==========================================
 local Theme = {
     Bg = Color3.fromRGB(14, 14, 16),
@@ -620,7 +600,7 @@ for _, name in ipairs({"GFFShellV10UI", "GFFShellV9UI", "GFFShellV8UI", "GFFShel
 end
 
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "GFFShellV10UI"
+ScreenGui.Name = "GFFShellV8UI"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.IgnoreGuiInset = true
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -669,7 +649,7 @@ TitleLabel.Size = UDim2.new(1, -96, 0, 18)
 TitleLabel.Position = UDim2.fromOffset(36, 7)
 TitleLabel.BackgroundTransparency = 1
 TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.Text = "Shell Collector V10"
+TitleLabel.Text = "Shell Collector V8.1"
 TitleLabel.TextColor3 = Theme.Text
 TitleLabel.TextSize = 13
 TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -796,7 +776,7 @@ StatsText.Size = UDim2.new(1, -20, 1, 0)
 StatsText.Position = UDim2.fromOffset(10, 0)
 StatsText.BackgroundTransparency = 1
 StatsText.Font = Enum.Font.Code
-StatsText.Text = "Setor: 0 | Top: -"
+StatsText.Text = "Tersimpan: 0 | Top: -"
 StatsText.TextColor3 = Theme.Text
 StatsText.TextSize = 10
 StatsText.TextXAlignment = Enum.TextXAlignment.Left
@@ -878,9 +858,9 @@ end
 createToggle(
     Content,
     "Auto Collect 1M+ (Highest -> Nearest)",
-    "Rarity tertinggi -> terdekat -> setor Base",
-    function() return env.ShellV10_AutoCollect end,
-    function(v) env.ShellV10_AutoCollect = v end,
+    "Selesaikan setor Base -> rarity terbesar -> terdekat",
+    function() return env.ShellV8_AutoCollect end,
+    function(v) env.ShellV8_AutoCollect = v end,
     10
 )
 
@@ -911,7 +891,9 @@ bindTap(BaseOverrideBtn, function()
     end
 end)
 
--- Kontrol Batas Nilai Minimum (1M+)
+-- ==========================================
+-- KONTROL BATAS NILAI MINIMUM (MULAI DARI 1M+)
+-- ==========================================
 local MIN_PRESETS = {
     { label = "1M+",   val = 1e6 },
     { label = "10M+",  val = 1e7 },
@@ -943,7 +925,7 @@ local presetBtns = {}
 local shellToggleUpdaters = {}
 
 local function refreshMinDisplay()
-    local cur = math.max(MIN_FLOOR, tonumber(env.ShellV10_MinValue) or MIN_FLOOR)
+    local cur = math.max(MIN_FLOOR, tonumber(env.ShellV8_MinValue) or MIN_FLOOR)
     MinTitle.Text = "MIN NILAI CANGKANG: " .. formatShortValue(cur) .. "+"
     for _, item in ipairs(presetBtns) do
         local isSel = (item.val == cur)
@@ -968,11 +950,11 @@ for idx, p in ipairs(MIN_PRESETS) do
 
     table.insert(presetBtns, { btn = b, val = p.val })
     bindTap(b, function()
-        env.ShellV10_MinValue = p.val
+        env.ShellV8_MinValue = p.val
         refreshMinDisplay()
         for _, entry in ipairs(ShellCatalog) do
-            local match = (entry.value >= p.val)
-            env.ShellV10_ShellFilter[entry.name] = match
+            local match = (p.val <= MIN_FLOOR) or (entry.value >= p.val) or (entry.value <= 0)
+            env.ShellV8_ShellFilter[entry.name] = match
             if shellToggleUpdaters[entry.name] then
                 shellToggleUpdaters[entry.name](match)
             end
@@ -981,12 +963,12 @@ for idx, p in ipairs(MIN_PRESETS) do
 end
 refreshMinDisplay()
 
--- Daftar Checklist Nama Cangkang (>= 1M)
+-- Daftar Checklist Nama Cangkang (Hanya 1M+)
 local SectionHeader = Instance.new("TextLabel")
 SectionHeader.Size = UDim2.new(1, 0, 0, 18)
 SectionHeader.BackgroundTransparency = 1
 SectionHeader.Font = Enum.Font.Code
-SectionHeader.Text = "  KATALOG 1M+ (TERBESAR -> TERKECIL)"
+SectionHeader.Text = "  KATALOG 1M+ (AUTO-UPDATE TERBESAR)"
 SectionHeader.TextColor3 = Theme.Muted
 SectionHeader.TextSize = 9
 SectionHeader.TextXAlignment = Enum.TextXAlignment.Left
@@ -1055,11 +1037,11 @@ local function rebuildCatalogUI()
             CatalogContainer,
             entry.name,
             subStr,
-            function() return env.ShellV10_ShellFilter[entry.name] ~= false end,
+            function() return env.ShellV8_ShellFilter[entry.name] ~= false end,
             function(v)
-                env.ShellV10_ShellFilter[entry.name] = v
-                if v and entry.value >= MIN_FLOOR and (tonumber(env.ShellV10_MinValue) or MIN_FLOOR) > entry.value then
-                    env.ShellV10_MinValue = MIN_FLOOR
+                env.ShellV8_ShellFilter[entry.name] = v
+                if v and entry.value > 0 and (tonumber(env.ShellV8_MinValue) or MIN_FLOOR) > entry.value then
+                    env.ShellV8_MinValue = MIN_FLOOR
                     refreshMinDisplay()
                 end
             end,
@@ -1070,10 +1052,10 @@ local function rebuildCatalogUI()
 end
 
 bindTap(SelectAllBtn, function()
-    env.ShellV10_MinValue = MIN_FLOOR
+    env.ShellV8_MinValue = MIN_FLOOR
     refreshMinDisplay()
     for _, entry in ipairs(ShellCatalog) do
-        env.ShellV10_ShellFilter[entry.name] = true
+        env.ShellV8_ShellFilter[entry.name] = true
         if shellToggleUpdaters[entry.name] then
             shellToggleUpdaters[entry.name](true)
         end
@@ -1082,7 +1064,7 @@ end)
 
 bindTap(UnselectAllBtn, function()
     for _, entry in ipairs(ShellCatalog) do
-        env.ShellV10_ShellFilter[entry.name] = false
+        env.ShellV8_ShellFilter[entry.name] = false
         if shellToggleUpdaters[entry.name] then
             shellToggleUpdaters[entry.name](false)
         end
@@ -1096,8 +1078,8 @@ createToggle(
     Content,
     "Anti AFK",
     "Cegah kick 20 menit",
-    function() return env.ShellV10_AntiAFK end,
-    function(v) env.ShellV10_AntiAFK = v end,
+    function() return env.ShellV8_AntiAFK end,
+    function(v) env.ShellV8_AntiAFK = v end,
     50
 )
 
@@ -1180,13 +1162,13 @@ local uiAlive = true
 task.spawn(function()
     while uiAlive and ScreenGui.Parent do
         SubtitleLabel.Text = "VOID // ROOT • " .. tostring(currentStatus)
-        StatsText.Text = string.format("Setor: %d | 1M+ Map: %d | Top: %s", deliveredCount, liveHighCount, topPreviewText)
-        task.wait(0.2)
+        StatsText.Text = string.format("Setor: %d | Top: %s", deliveredCount, topPreviewText)
+        task.wait(0.25)
     end
 end)
 
 bindTap(CloseBtn, function()
     uiAlive = false
-    env.ShellV10_AutoCollect = false
+    env.ShellV8_AutoCollect = false
     ScreenGui:Destroy()
 end)
